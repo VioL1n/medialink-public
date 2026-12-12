@@ -10,6 +10,9 @@ frontend/dist/
 .env
 .env.*
 !.env.example
+!.env.existing.example
+/dist/
+*.strm
 *.db
 *.db-wal
 *.db-shm
@@ -29,6 +32,9 @@ htmlcov/
 
 # Runtime data if MEDIALINK_DATA is placed inside the repository.
 /runtime/
+vault/
+local-metadata/
+credentials.enc
 backups/
 *-browser/
 tmdb-images/

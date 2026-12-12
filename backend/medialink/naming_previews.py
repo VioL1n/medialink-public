@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 from .core import Problem, blocking, resource_key
+from .episode_matching import conflicts, match_episodes
 from .llm import BATCH_SIZE
 from .magnets import preview_snapshot
 from .naming import build_plan, media_snapshot, model_candidates, normalize_resolution, public_naming
@@ -98,15 +99,40 @@ class NamingPreviews:
             raise Problem("请先关联 TMDB 电影或剧集，再生成命名预览", 422)
         if not self.store.settings()["llm_enabled"]:
             raise Problem("请先在服务连接中启用大模型辅助命名", 409)
-        identifier, run_id = uuid.uuid4().hex, uuid.uuid4().hex
-        secret = await blocking(self.vault.seal, json.dumps(data))
-        draft = {"preview_id": identifier, "run_id": run_id, "status": "preparing", "revision": 0,
-                 "binding": request_binding(data), "request_enc": secret, "root": None, "selection": None,
-                 "naming": {"version": 2, "files": [], "plan": [], "overrides": {}, "locked": False,
-                            "review_required": True}, "error": None}
+        draft = await self.new_draft(data)
         self.save(draft)
-        self.launch(identifier, self.prepare(identifier, run_id))
+        self.launch(draft["preview_id"], self.prepare(draft["preview_id"], draft["run_id"]))
         return draft
+
+    async def new_draft(self, data):
+        secret = await blocking(self.vault.seal, json.dumps(data))
+        return {"preview_id": uuid.uuid4().hex, "run_id": uuid.uuid4().hex, "status": "preparing", "revision": 0,
+                "binding": request_binding(data), "request_enc": secret, "root": None, "selection": None,
+                "naming": {"version": 2, "files": [], "plan": [], "overrides": {}, "locked": False,
+                           "review_required": True}, "error": None}
+
+    async def from_manifest(self, data, snapshot, detail, inclusions):
+        """Internal use only. The assistant has already read the complete server-side inventory."""
+        draft = await self.new_draft(data)
+        draft.update(root=snapshot["root"], status="ready")
+        draft["naming"] = self.manifest_plan(draft, data, snapshot, detail, inclusions=inclusions)
+        if not self.store.settings()["llm_enabled"]:
+            return draft
+        identifier = draft["preview_id"]
+        self.save(draft)
+        try:
+            await self.analyze(identifier, draft["run_id"])
+            return self.get(identifier)
+        except BaseException:
+            self.delete(identifier)
+            raise
+
+    @staticmethod
+    def manifest_plan(draft, data, snapshot, detail, **choices):
+        return build_plan({**draft["naming"], "media": media_snapshot(detail),
+                           "season_number": data["media"].get("season_number"),
+                           "resolution": normalize_resolution(data.get("resolution")), **choices,
+                           "files": [{"path": item["path"], "size": item["size"]} for item in snapshot["files"]]})
 
     async def prepare(self, identifier, run_id):
         try:
@@ -140,10 +166,7 @@ class NamingPreviews:
                 if draft is None:
                     return
                 draft.update(root=snapshot["root"], selection=selection)
-                draft["naming"] = build_plan({**draft["naming"], "media": media_snapshot(detail),
-                    "season_number": media.get("season_number"), "resolution": normalize_resolution(data.get("resolution")),
-                    "selected_paths": selected_paths,
-                    "files": [{"path": item["path"], "size": item["size"]} for item in snapshot["files"]]})
+                draft["naming"] = self.manifest_plan(draft, data, snapshot, detail, selected_paths=selected_paths)
                 self.save(draft)
                 await self.analyze(identifier, run_id)
         except asyncio.CancelledError:
@@ -164,11 +187,20 @@ class NamingPreviews:
         if draft is None:
             return
         candidates = model_candidates(draft["naming"])
-        draft.update(status="analyzing" if candidates else "ready", error=None)
-        draft["naming"]["llm"] = {"status": "running" if candidates else "completed",
-                                  "message": "正在识别命名信息" if candidates else "命名预览已生成，请核对后确认入库"}
+        matching = conflicts(draft["naming"])
+        running = candidates or matching
+        draft.update(status="analyzing" if running else "ready", error=None)
+        draft["naming"]["llm"] = {"status": "running" if running else "completed",
+                                  "message": "正在识别命名信息" if running else "命名预览已生成，请核对后确认入库"}
         self.save(draft)
         try:
+            if matching:
+                matched = await match_episodes(draft["naming"], self.tmdb, self.llm)
+                draft = self.current(identifier, run_id)
+                if draft is None:
+                    return
+                draft["naming"] = matched
+                self.save(draft)
             for offset in range(0, len(candidates), BATCH_SIZE):
                 result = await self.llm.suggest(draft["naming"], candidates[offset:offset + BATCH_SIZE])
                 draft = self.current(identifier, run_id)
@@ -201,6 +233,7 @@ class NamingPreviews:
         else:
             if draft["naming"].get("llm", {}).get("status") == "completed":
                 draft["naming"]["suggestions"] = {}
+                draft["naming"]["episode_matches"] = {}
             draft["naming"] = build_plan(draft["naming"])
             draft.update(status="analyzing", error=None)
             self.save(draft)

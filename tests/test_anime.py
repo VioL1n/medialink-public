@@ -252,6 +252,7 @@ def test_store_rejects_duplicate_subscription(local_store):
 async def test_schedule_links_tmdb_in_background(local_store):
     mikan = Mikan(lambda: DEFAULTS, local_store.path.parent)
     mikan.schedule = AsyncMock(return_value=Mikan.parse_schedule(HOME, BASE))
+    mikan.bangumi = AsyncMock(return_value={"bgm_id": None})
     tmdb = AsyncMock()
     tmdb.search.return_value = {"items": [{"type": "tv", "id": 260001, "title": "用【循环利息】强制收回借出的魔力",
                                            "year": 2026}]}

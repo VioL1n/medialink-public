@@ -5,8 +5,18 @@ import ts from 'typescript'
 
 const source=await readFile(new URL('../src/resourceOrder.ts',import.meta.url),'utf8')
 const {outputText}=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}})
-const {sortResources,mergeResourceResults}=await import('data:text/javascript;base64,'+Buffer.from(outputText).toString('base64'))
+const {sortResources,mergeResourceResults,taskSources}=await import('data:text/javascript;base64,'+Buffer.from(outputText).toString('base64'))
 const resource=(key,resolution,score=0)=>({key,resolution,match:{score}})
+
+test('task payload keeps each provider within the API limit without trimming visible results',()=>{
+  const posts=Array.from({length:20},(_,i)=>({provider:'telegram',url:'https://example.org/'+i}))
+  const all=[...posts,{provider:'home',url:''},{provider:'yts',url:''}]
+  const saved=taskSources(all)
+  assert.equal(saved.length,20)
+  assert.deepEqual([...new Set(saved.map(s=>s.provider))],['telegram','home','yts'])
+  assert.equal(all.length,22)
+  assert.deepEqual(taskSources(posts),posts)
+})
 
 test('all resolution tiers, equivalent 2160P/4K and unknowns',()=>{
   const values=[undefined,'unknown','480P','720P','1080I','1080P','2160P','4K','8K']
@@ -42,4 +52,19 @@ test('merge retains sources and matched queries and sorts updated scores',()=>{
   assert.deepEqual(result[0].sources,[nyaa,knaben])
   assert.deepEqual(result[0].matched_queries,['中文名','英文名'])
   assert.deepEqual(a.sources,[nyaa])
+})
+
+test('live partial hits cannot discard archived facts or duplicate the homepage source',()=>{
+  const home={provider:'home',name:'首页已收录',url:''}
+  const archive={...hit('a','4K'),link:'archived',published:'2026-12-12',password:'abcd',sources:[home]}
+  const live={...hit('a',null),link:'live',published:null,password:'',size:'1 GiB',sources:[{provider:'nyaa',url:'https://example.org'}]}
+  for(const [first,second] of [[archive,live],[live,archive]]){
+    const [merged]=mergeResourceResults([first],[second,second])
+    assert.equal(merged.resolution,'4K')
+    assert.equal(merged.published,'2026-12-12')
+    assert.equal(merged.size,'1 GiB')
+    assert.equal(merged.password,'abcd')
+    assert.equal(merged.link,'live')
+    assert.equal(merged.sources.length,2)
+  }
 })

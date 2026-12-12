@@ -13,15 +13,17 @@ const tabs = [
   {id:'network', name:'目录与网络', icon:Folder},
   {id:'security', name:'安全与访问', icon:LockKeyhole},
 ]
-const tab = ref('search')
+const tab = ref(window.location.hash === '#/settings?agent=1' ? 'connections' : 'search')
 const saved = ref(copySettings(props.values)), draft = ref(copySettings(props.values))
 const states = reactive<Record<string, {busy:boolean; error:string; message:string}>>({})
-const searchFields = ['enabled_search_sources', 'default_use_tmdb', 'knaben_url', 'limetorrents_url', 'nyaa_url', 'mikan_url', 'yts_url', 'eztv_url']
+const searchFields = ['enabled_search_sources', 'default_use_tmdb', 'torbt_url', 'knaben_url', 'limetorrents_url', 'nyaa_url', 'mikan_url', 'yts_url', 'eztv_url']
 const connectionFields = ['openlist_url', 'openlist_db', 'emby_url']
 const llmFields = ['llm_enabled', 'llm_base_url', 'llm_model', 'llm_use_proxy']
-const networkFields = ['media_root', 'strm_root', 'staging_root', 'strm_local', 'anime_target', 'proxy', 'magnet_use_proxy']
+const agentFields = ['llm_agent_enabled', 'llm_agent_model']
+const networkFields = ['media_root', 'strm_root', 'staging_root', 'strm_local', 'anime_target', 'proxy', 'magnet_use_proxy', 'local_metadata']
 const accessFields = ['public_access_enabled', 'public_access_hosts']
 const sites = [
+  {key:'torbt_url', name:'TorBT 地址'},
   {key:'knaben_url', name:'Knaben API 地址'}, {key:'limetorrents_url', name:'LimeTorrents 地址'},
   {key:'nyaa_url', name:'Nyaa 地址'},
   {key:'mikan_url', name:'蜜柑计划地址（每日番剧与追番订阅）'},
@@ -37,6 +39,25 @@ const healthNames:Record<string,string> = {openlist:'OpenList', emby:'Emby', p11
 const tmdbCredential = ref(''), tmdbType = ref<'token'|'api_key'>(saved.value.tmdb_auth_type || 'token')
 const tmdbHealth = ref<{ok:boolean; message:string}|null>(null)
 const llmKey = ref(''), llmHealth = ref<{ok:boolean; message:string}|null>(null)
+const customLlmUrl = ref('')
+const llmService = computed({
+  get: () => draft.value.llm_base_url === saved.value.llm_openai_base_url ? 'openai' : 'custom',
+  set(service: string) {
+    if (service === 'openai') {
+      customLlmUrl.value = draft.value.llm_base_url
+      draft.value.llm_base_url = saved.value.llm_openai_base_url
+    } else {
+      draft.value.llm_base_url = customLlmUrl.value
+    }
+    llmKey.value = ''
+  },
+})
+const llmNeedsNewKey = computed(() => {
+  if (!saved.value.llm_key_saved) return false
+  try {
+    return new URL(draft.value.llm_base_url).origin !== new URL(saved.value.llm_base_url).origin
+  } catch { return true }
+})
 const apiHash = ref(''), openlistToken = ref(''), embyToken = ref(''), cookies = ref('')
 const phone = ref(''), tgCode = ref(''), tgPassword = ref(''), tgStage = ref('phone')
 const qr = ref(false), qrNonce = ref(0), qrStatus = ref('waiting')
@@ -49,7 +70,17 @@ const networkDirty = computed(() => dirty(networkFields))
 const accessDirty = computed(() => dirty(accessFields))
 const connectionsDirty = computed(() => dirty(connectionFields) || !!openlistToken.value || !!embyToken.value)
 const telegramDirty = computed(() => dirty(['telegram_api_id']) || !!apiHash.value)
-const llmDirty = computed(() => dirty(llmFields) || !!llmKey.value.trim())
+const llmDirty = computed(() => dirty(llmFields) || dirty(agentFields) || !!llmKey.value.trim())
+watch(() => draft.value.llm_base_url, (next, previous) => {
+  if (llmKey.value) {
+    try {
+      if (new URL(next).origin !== new URL(previous).origin) llmKey.value = ''
+    } catch { llmKey.value = '' }
+  }
+  llmHealth.value = null
+  state('llm').message = ''
+  state('llm').error = ''
+})
 function accept(next:SettingsValues, fields:string[] = []) {
   if (!alive) return
   draft.value = reconcileDraft(saved.value, draft.value, next, fields)
@@ -112,15 +143,22 @@ async function checkTmdb() {
 }
 async function saveLlm(clear = false) {
   await perform('llm', async () => {
-    const values = clear ? {llm_api_key:null, llm_enabled:false} : settingsPatch(draft.value, llmFields)
+    const agentEnabled = saved.value.llm_agent_enabled
+    const fields = dirty(agentFields) ? [...llmFields, ...agentFields] : llmFields
+    const values = clear ? {llm_api_key:null, llm_enabled:false, llm_agent_enabled:false} : settingsPatch(draft.value, fields)
     if (!clear && llmKey.value.trim()) values.llm_api_key = llmKey.value.trim()
     await patch(values)
     llmKey.value = ''; llmHealth.value = null
-    state('llm').message = clear ? '大模型密钥已清除，辅助命名已关闭' : '大模型配置已保存'
+    state('llm').message = clear
+      ? (agentEnabled ? '大模型密钥已清除，入库助手和辅助命名已关闭' : '大模型密钥已清除，辅助命名已关闭')
+      : '大模型配置已保存'
   })
 }
-async function checkLlm() {
-  await perform('llm', async () => { llmHealth.value = await props.request('/llm/check', 'POST', {}) })
+async function checkLlm(agent = false) {
+  await perform('llm', async () => {
+    llmHealth.value = null
+    llmHealth.value = await props.request(agent ? '/agent/check' : '/llm/check', 'POST', {})
+  })
 }
 async function sendCode() {
   await perform('telegram', async () => { await props.request('/telegram/code', 'POST', {phone:phone.value}); tgStage.value = 'code'; state('telegram').message = '请查看 Telegram 登录验证码' })
@@ -183,47 +221,61 @@ onBeforeUnmount(() => { alive = false; stopQR(); qrNonce.value++ })
 
 <template>
   <section class="settings-page">
-    <div class="page-heading"><div><span class="eyebrow">MAKE IT YOURS</span><h1>设置<span>.</span></h1><p>选择搜索来源，连接媒体库，管理你的访问方式。</p></div></div>
+    <div class="page-heading"><h1>设置</h1></div>
     <div class="settings-tabs" role="tablist" aria-label="设置分类">
       <button v-for="(item,index) in tabs" :id="'settings-tab-'+item.id" :key="item.id" role="tab" :aria-selected="tab===item.id" :aria-controls="'settings-panel-'+item.id" :tabindex="tab===item.id?0:-1" :class="{active:tab===item.id}" @click="tab=item.id" @keydown="moveTab($event,index)"><component :is="item.icon" :size="17"/>{{item.name}}</button>
     </div>
 
     <div v-show="tab==='search'" id="settings-panel-search" role="tabpanel" aria-labelledby="settings-tab-search">
       <form class="settings-card" @submit.prevent="saveGroup('search',searchFields)"><fieldset :disabled="state('search').busy">
-        <h2><Search :size="20"/>默认搜索源</h2><p>启用的来源会显示在资源搜索和影片详情中，并默认勾选。搜索时可临时取消。</p>
-        <div class="settings-source-list"><label v-for="source in sources" :key="source.id" class="settings-source-option"><input v-model="draft.enabled_search_sources" type="checkbox" :value="source.id" :aria-label="'启用 '+source.name"/><span><b>{{source.name}}</b><small>{{source.kind==='index'?'搜索已索引的 Telegram 频道':'搜索网站资源'}}</small></span></label></div>
-        <p v-if="!draft.enabled_search_sources.length" class="settings-hint">全部关闭后仍可浏览影视资料和手动入库，资源搜索暂时停用。</p>
-        <div class="card-divider"/><label class="settings-checkbox"><input v-model="draft.default_use_tmdb" type="checkbox"/><span>普通搜索默认开启 TMDB 片名辅助</span></label><p>普通搜索可临时调整；影片详情始终根据已选影片搜索。TMDB 凭据在“服务连接”中配置。</p>
-        <div class="card-divider"/><p>首页由 Telegram 频道、YTS、EZTV 与蜜柑计划聚合，需要配置 TMDB 凭据；国产剧集来自已添加的 Telegram 115 频道。</p>
-        <details class="settings-advanced"><summary>网站地址配置</summary><label v-for="site in sites" :key="site.key">{{site.name}}<input v-model="draft[site.key]" :aria-label="site.name" required/></label><p>网站请求使用已保存的应用代理。</p></details>
+        <h2><Search :size="20"/>默认搜索源</h2>
+        <div class="settings-source-list"><label v-for="source in sources" :key="source.id" class="settings-source-option"><input v-model="draft.enabled_search_sources" type="checkbox" :value="source.id" :aria-label="'启用 '+source.name"/><b>{{source.name}}</b></label></div>
+        <p aria-live="polite">{{draft.enabled_search_sources.length?'已选来源用于搜索和影片详情，搜索时可临时取消勾选':'全部关闭会停用实时搜索，仍可浏览影片和手动入库'}}</p>
+        <p v-if="draft.enabled_search_sources.includes('torbt')">TorBT 可能公开最近搜索的关键词，包括打开影片详情时自动查询的片名。</p>
+        <label class="settings-checkbox"><input v-model="draft.default_use_tmdb" type="checkbox"/><span>普通搜索默认开启 TMDB 片名辅助</span></label>
+        <p>豆瓣热门可直接按片名搜索。TMDB 用于辅助识别本地资源、规范命名和刮削。</p>
+        <details class="settings-advanced"><summary>网站地址配置</summary><div class="settings-field-grid"><label v-for="site in sites" :key="site.key">{{site.name}}<input v-model="draft[site.key]" :aria-label="site.name" required/></label></div><p>各网站共用应用代理。</p></details>
         <p v-if="state('search').error" class="error-text" role="alert">{{state('search').error}}</p><p v-if="state('search').message" class="settings-success" role="status">{{state('search').message}}</p>
-        <div class="settings-actions"><span>{{searchDirty?'有未保存的更改':'已与保存配置同步'}}</span><button class="primary" :disabled="!searchDirty"><Loader2 v-if="state('search').busy" :size="17" class="spin"/><Check v-else :size="17"/>保存搜索偏好</button></div>
+        <div class="settings-actions"><span v-if="searchDirty">有未保存的更改</span><button class="primary" :disabled="!searchDirty"><Loader2 v-if="state('search').busy" :size="17" class="spin"/><Check v-else :size="17"/>保存搜索偏好</button></div>
       </fieldset></form>
     </div>
 
     <div v-show="tab==='connections'" id="settings-panel-connections" role="tabpanel" aria-labelledby="settings-tab-connections">
-      <div class="settings-check-row"><p>登录与检测使用已保存配置。修改配置后，请先保存。</p><button class="outline" :disabled="state('check').busy" @click="check"><RefreshCw :size="16" :class="{spin:state('check').busy}"/>检测连接</button></div>
+      <div class="settings-check-row"><p>登录和检测使用已保存的配置</p><button class="outline" :disabled="state('check').busy" @click="check"><RefreshCw :size="16" :class="{spin:state('check').busy}"/>检测连接</button></div>
       <p v-if="state('check').error" class="error-text" role="alert">{{state('check').error}}</p>
-      <div v-if="Object.keys(health).length" class="health-grid"><div v-for="(item,key) in health" :key="key"><CheckCircle2 v-if="item.ok" :size="18"/><AlertCircle v-else :size="18"/><b>{{healthNames[key]||key}}</b><small>{{item.message}}</small></div></div>
+      <div v-if="Object.keys(health).length" class="health-grid" role="status"><div v-for="(item,key) in health" :key="key"><CheckCircle2 v-if="item.ok" :size="18"/><AlertCircle v-else :size="18"/><b>{{healthNames[key]||key}}</b><small>{{item.message}}</small></div></div>
       <div class="settings-grid">
         <form class="settings-card llm-settings" @submit.prevent="saveLlm()"><fieldset :disabled="state('llm').busy">
-          <h2><Sparkles :size="20"/>大模型辅助命名</h2>
-          <p>规则无法解析清晰度或季集号时自动补全。生成建议后，在任务详情核对并确认重命名。</p>
+          <h2><Sparkles :size="20"/>大模型服务</h2>
+          <label class="settings-checkbox"><input v-model="draft.llm_agent_enabled" type="checkbox"/><span>启用首页入库助手</span></label>
+          <p>用自然语言找片、筛选资源和准备入库。助手会将你的请求和必要的筛选信息发送给模型服务商，可能产生费用。请勿输入账号凭据。</p>
           <label class="settings-checkbox"><input v-model="draft.llm_enabled" type="checkbox"/><span>启用大模型辅助命名</span></label>
-          <label>大模型 Base URL<input v-model="draft.llm_base_url" type="url" placeholder="https://服务地址/compatible-mode/v1"/></label>
-          <p class="settings-hint">使用 OpenAI 兼容地址，保留 /v1 等路径前缀，勿填写 /chat/completions。</p>
+          <p>独立补全清晰度和季集号。只有模型建议、无法核实分集时需确认。</p>
+          <label>大模型服务<select v-model="llmService" aria-label="大模型服务">
+            <option value="openai">OpenAI 官方</option>
+            <option value="custom">自定义（OpenAI 兼容）</option>
+          </select></label>
+          <label>大模型 Base URL<input v-model="draft.llm_base_url" type="url" :readonly="llmService==='openai'" required placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false"/></label>
+          <p v-if="llmService==='custom'">填写兼容 OpenAI Chat Completions 的地址，保留 /v1 等路径前缀。系统会自动追加 /chat/completions。</p>
           <label>大模型名称<input v-model="draft.llm_model" placeholder="填写服务控制台中的模型 ID" autocomplete="off"/></label>
+          <label>入库助手模型（可选）<input v-model="draft.llm_agent_model" placeholder="留空使用上面的大模型" autocomplete="off" spellcheck="false"/></label>
+          <p>两个功能共用服务地址、API Key 和代理。可为入库助手单独指定同一服务中的模型 ID。</p>
           <div v-if="saved.llm_key_saved" class="connected-row"><CheckCircle2 :size="18"/>API Key 已保存在凭据存储<button type="button" class="text-button" @click="saveLlm(true)">清除大模型密钥</button></div>
-          <label>大模型 API Key<input v-model="llmKey" type="password" autocomplete="off" :placeholder="saved.llm_key_saved?'留空保留已保存密钥':'填写 API Key'"/></label>
+          <p v-if="llmNeedsNewKey">服务地址已变更，请填写新服务的 API Key。已保存的密钥不会用于新地址。</p>
+          <label>大模型 API Key<input v-model="llmKey" type="password" autocomplete="off" :required="llmNeedsNewKey" :placeholder="saved.llm_key_saved&&!llmNeedsNewKey?'留空保留已保存密钥':'填写 API Key'"/></label>
           <label class="settings-checkbox"><input v-model="draft.llm_use_proxy" type="checkbox"/><span>大模型使用应用代理</span></label>
-          <p class="settings-hint">默认直连；开启后使用“目录与网络”中已保存的代理。</p>
-          <div class="tmdb-setting-actions"><button class="primary" :disabled="!llmDirty">保存大模型配置</button><button type="button" class="outline" :disabled="!saved.llm_configured" @click="checkLlm">检测大模型</button></div>
-          <p class="settings-hint">检测使用已保存配置，发送一个小型命名样例。</p>
+          <p v-if="draft.llm_use_proxy">使用“目录与网络”中保存的代理</p>
+          <div class="tmdb-setting-actions">
+            <button class="primary" :disabled="!llmDirty">保存大模型配置</button>
+            <button type="button" class="outline" :disabled="!saved.llm_configured" @click="checkLlm()">检测大模型</button>
+            <button type="button" class="outline" :disabled="!saved.llm_agent_configured" @click="checkLlm(true)">检测入库助手</button>
+          </div>
+          <p>两项检测分别使用固定的命名和搜索样例，按已保存的配置发送。检测不会搜索或创建任务。</p>
           <p v-if="llmHealth" :class="{'error-text':!llmHealth.ok}" role="status">{{llmHealth.message}}</p>
           <p v-if="state('llm').error" class="error-text" role="alert">{{state('llm').error}}</p><p v-if="state('llm').message" class="settings-success" role="status">{{state('llm').message}}</p>
         </fieldset></form>
         <form class="settings-card" @submit.prevent="saveTmdb()"><fieldset :disabled="state('tmdb').busy">
-          <h2><Film :size="20"/>TMDB 影视资料</h2><p>热门海报、影片详情与片名辅助，共用应用代理。</p>
+          <h2><Film :size="20"/>TMDB 影视资料</h2><p>用于首页、影片详情和片名辅助</p>
           <div v-if="saved.tmdb_configured" class="connected-row"><CheckCircle2 :size="18"/>已保存 {{saved.tmdb_auth_type==='api_key'?'API Key':'Read Access Token'}}<button type="button" class="text-button" @click="saveTmdb(true)">清除凭据</button></div>
           <label>授权类型<select v-model="tmdbType" aria-label="TMDB 授权类型"><option value="token">Read Access Token（推荐）</option><option value="api_key">API Key</option></select></label>
           <label>TMDB 凭据<input v-model="tmdbCredential" type="password" autocomplete="off" :placeholder="saved.tmdb_configured?'留空保留已保存凭据':'填写 API Read Access Token 或 API Key'"/></label>
@@ -232,8 +284,8 @@ onBeforeUnmount(() => { alive = false; stopQR(); qrNonce.value++ })
           <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer" class="text-button">前往 TMDB 获取凭据 <ArrowUpRight :size="13"/></a>
         </fieldset></form>
         <div class="settings-card"><fieldset :disabled="state('telegram').busy">
-          <h2><Radio :size="20"/>Telegram</h2><p>公开网页模式无需个人 API 或账号登录，每 5 分钟检查更新。</p><button class="outline wide" @click="emit('channels')">添加公开频道</button>
-          <details class="telegram-api" :open="saved.telegram_connected"><summary>个人账号 API 模式（可选）</summary><p>私有频道或完整账号同步使用自己的 API ID 和 API Hash。</p>
+          <h2><Radio :size="20"/>Telegram</h2><p>公开频道无需登录，每 5 分钟检查更新</p><button class="outline wide" @click="emit('channels')">添加公开频道</button>
+          <details class="telegram-api" :open="saved.telegram_connected"><summary>个人账号 API 模式（可选）</summary><p>同步私有频道或完整账号时需填写个人 API 凭据</p>
             <label>API ID<input v-model="draft.telegram_api_id" inputmode="numeric" placeholder="从 my.telegram.org 获取"/></label><label>API Hash<input v-model="apiHash" type="password" autocomplete="off" :placeholder="saved.telegram_hash_saved?'已保存在凭据存储；留空保持':'填写 API Hash'"/></label>
             <button class="outline wide" :disabled="!telegramDirty" @click="saveTelegram">保存 API 配置</button><div class="card-divider"/>
             <div v-if="saved.telegram_connected" class="connected-row"><CheckCircle2 :size="18"/>已保存登录会话<button class="text-button" @click="disconnect('telegram')">退出</button></div>
@@ -243,17 +295,18 @@ onBeforeUnmount(() => { alive = false; stopQR(); qrNonce.value++ })
           </details><p v-if="state('telegram').error" class="error-text" role="alert">{{state('telegram').error}}</p><p v-if="state('telegram').message" class="settings-success" role="status">{{state('telegram').message}}</p>
         </fieldset></div>
         <div class="settings-card"><fieldset :disabled="state('p115').busy">
-          <h2><Download :size="20"/>115 网盘</h2><p>磁力下载使用 OpenList 已有授权；分享转存需要单独登录，并核对两边账号。</p>
+          <h2><Download :size="20"/>115 网盘</h2><p>磁力下载沿用 OpenList 授权。转存分享需单独登录同一账号</p>
           <div v-if="saved.p115_connected" class="connected-row"><CheckCircle2 :size="18"/>已保存登录信息<button class="text-button" @click="disconnect('p115')">退出</button></div>
           <template v-else><button class="primary wide" @click="startQR">扫码登录 115</button>
             <div v-if="qr" class="qr-box"><img :src="'/api/v1/p115/qr/image?v='+qrNonce" alt="115 登录二维码"/><p>{{qrStatus==='scanned'?'已扫码，请在手机确认':qrStatus==='expired'?'二维码已过期，请重新获取':qrStatus==='canceled'?'手机已取消登录，请重新获取':qrStatus==='error'?'验证中断，可继续验证或重新扫码':'用 115 App 扫码并确认登录'}}</p><button v-if="qrStatus==='error'" class="outline" @click="resumeQR">继续验证</button></div>
             <details><summary>使用已有 Cookie 登录</summary><label>115 Cookie<textarea v-model="cookies" placeholder="UID=…; CID=…; SEID=…" autocomplete="off"/></label><button class="outline wide" :disabled="!cookies" @click="cookieLogin">验证并安全保存</button></details>
           </template><p v-if="state('p115').error" class="error-text" role="alert">{{state('p115').error}}</p><p v-if="state('p115').message" class="settings-success" role="status">{{state('p115').message}}</p>
         </fieldset></div>
-        <form class="settings-card" @submit.prevent="saveConnections"><fieldset :disabled="state('connections').busy">
+        <form class="settings-card openlist-settings" @submit.prevent="saveConnections"><fieldset :disabled="state('connections').busy">
           <h2><Folder :size="20"/>OpenList 与 Emby</h2>
           <label>OpenList 地址<input v-model="draft.openlist_url" required/></label><label>OpenList 配置数据库<input v-model="draft.openlist_db"/></label><label>OpenList Token（可选）<input v-model="openlistToken" type="password" placeholder="留空保留已保存令牌或复用本机数据库令牌" autocomplete="off"/></label>
-          <label>Emby 地址<input v-model="draft.emby_url" required/></label><label>Emby API Key（可选）<input v-model="embyToken" type="password" placeholder="留空保留已保存密钥；原生部署可复用系统凭据" autocomplete="off"/></label>
+          <label>Emby 地址<input v-model="draft.emby_url" required/></label><label>Emby API Key（入库刷新需要）<input v-model="embyToken" type="password" placeholder="留空保留已保存密钥；原生部署可复用系统凭据" autocomplete="off"/></label>
+          <p class="settings-hint">连接检测只检查 Emby 服务是否可达。首次入库前请确认已保存有效的 API Key。</p>
           <p v-if="state('connections').error" class="error-text" role="alert">{{state('connections').error}}</p><p v-if="state('connections').message" class="settings-success" role="status">{{state('connections').message}}</p><button class="primary" :disabled="!connectionsDirty">保存连接配置</button>
         </fieldset></form>
       </div>
@@ -261,26 +314,31 @@ onBeforeUnmount(() => { alive = false; stopQR(); qrNonce.value++ })
 
     <div v-show="tab==='network'" id="settings-panel-network" role="tabpanel" aria-labelledby="settings-tab-network">
       <form class="settings-card" @submit.prevent="saveGroup('network',networkFields)"><fieldset :disabled="state('network').busy">
-        <h2><Folder :size="20"/>目录与网络</h2><p>新入库默认保留原文件名和目录层级。勾选“自动规范命名”后，电影按 TMDB 原语片名与清晰度命名，剧集按中文名（无中文时用原名）与季集号命名；缺少信息时暂停等待补全。存在活动任务时暂不能修改目录映射。</p>
+        <h2><Folder :size="20"/>目录映射</h2><p>有活动任务时无法修改目录映射</p>
         <div class="settings-field-grid"><label v-for="directory in directories" :key="directory.key">{{directory.name}}<input v-model="draft[directory.key]" :aria-label="directory.name" :required="directory.key!=='anime_target'"/></label></div>
-        <label>代理地址（搜索源／Telegram／TMDB）<input v-model="draft.proxy" placeholder="socks5://127.0.0.1:7890" aria-label="代理地址"/></label><p>留空使用直连。更改后将用于后续请求，Telegram 连接会重新建立。</p>
+        <div class="card-divider"/>
+        <label class="settings-checkbox"><input v-model="draft.local_metadata" type="checkbox"/><span>由 MediaLink 刮削本地元数据</span></label>
+        <p>自动规范命名的任务会在 STRM 旁保存 TMDB 资料和图片。已有文件会保留，资料缺失时由 Emby 按媒体库设置尝试在线匹配。</p>
+        <p class="settings-hint">关闭后停止生成和恢复文件。已完成的任务可从详情页单独补刮削。</p>
+        <div class="card-divider"/>
+        <label>代理地址（搜索源／Telegram／TMDB）<input v-model="draft.proxy" placeholder="socks5://127.0.0.1:7890" aria-label="代理地址"/></label><p>留空直连。</p>
         <label class="settings-checkbox"><input v-model="draft.magnet_use_proxy" type="checkbox"/><span>磁力解析使用应用代理</span></label>
-        <p class="settings-hint">默认直连。HTTP 代理不支持 DHT 与 UDP，开启后冷门磁力可能无法解析。</p>
+        <p class="settings-hint">HTTP 代理不支持 DHT 和 UDP，开启后冷门磁力可能无法解析</p>
         <p v-if="state('network').error" class="error-text" role="alert">{{state('network').error}}</p><p v-if="state('network').message" class="settings-success" role="status">{{state('network').message}}</p>
-        <div class="settings-actions"><span>{{networkDirty?'有未保存的更改':'已与保存配置同步'}}</span><button class="primary" :disabled="!networkDirty"><Loader2 v-if="state('network').busy" :size="17" class="spin"/><Check v-else :size="17"/>保存目录与网络</button></div>
+        <div class="settings-actions"><span v-if="networkDirty">有未保存的更改</span><button class="primary" :disabled="!networkDirty"><Loader2 v-if="state('network').busy" :size="17" class="spin"/><Check v-else :size="17"/>保存目录与网络</button></div>
       </fieldset></form>
     </div>
 
     <div v-show="tab==='security'" id="settings-panel-security" role="tabpanel" aria-labelledby="settings-tab-security" class="settings-grid">
       <form class="settings-card" @submit.prevent="changePassword"><fieldset :disabled="state('password').busy">
-        <h2><LockKeyhole :size="20"/>修改访问密码</h2><p>修改的是 MediaLink 的个人访问密码。成功后所有设备都需要重新登录。</p>
+        <h2><LockKeyhole :size="20"/>修改访问密码</h2><p>修改后，所有设备都需要重新登录</p>
         <label>当前密码<input v-model="currentPassword" type="password" autocomplete="current-password" minlength="8" maxlength="200" required/></label><label>新密码<input v-model="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="200" placeholder="8–200 个字符" required/></label><label>确认新密码<input v-model="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="200" required/></label>
         <p v-if="state('password').error" class="error-text" role="alert">{{state('password').error}}</p><button class="primary" :disabled="!currentPassword||!newPassword||!confirmPassword"><Loader2 v-if="state('password').busy" :size="17" class="spin"/><LockKeyhole v-else :size="17"/>修改密码并重新登录</button>
       </fieldset></form>
       <form class="settings-card public-access-settings" @submit.prevent="saveGroup('access',accessFields)"><fieldset :disabled="state('access').busy">
-        <h2><Globe :size="20"/>公网访问</h2><p>开启后可通过允许的公网域名或 IP 登录 MediaLink。</p>
+        <h2><Globe :size="20"/>公网访问</h2>
         <div class="public-access-toggle"><label id="public-access-label">允许公网访问</label><button type="button" role="switch" aria-labelledby="public-access-label" :aria-checked="!!draft.public_access_enabled" :class="{enabled:draft.public_access_enabled}" @click="draft.public_access_enabled=!draft.public_access_enabled"><span/></button></div>
-        <label>允许的公网域名或 IP<textarea v-model="draft.public_access_hosts" placeholder="例如 media.example.com；多个地址用英文逗号或换行分隔" aria-label="允许的公网域名或 IP"/></label><p>不包含协议、端口或路径。保存后立即生效；端口映射或反向代理需单独配置。</p>
+        <label>允许的公网域名或 IP<textarea v-model="draft.public_access_hosts" placeholder="例如 media.example.com，多个地址用英文逗号或换行分隔" aria-label="允许的公网域名或 IP"/></label><p>请省略协议、端口和路径。保存后立即生效，端口映射或反向代理需单独配置</p>
         <p v-if="state('access').error" class="error-text" role="alert">{{state('access').error}}</p><p v-if="state('access').message" class="settings-success" role="status">{{state('access').message}}</p><button class="primary" :disabled="!accessDirty"><Check :size="17"/>保存访问设置</button>
       </fieldset></form>
     </div>

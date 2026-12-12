@@ -15,21 +15,27 @@ from urllib.parse import parse_qs, urlparse
 
 DATA = Path(os.environ.get("MEDIALINK_DATA", str(Path.home() / "Library/Application Support/MediaLink")))
 SERVICE = "asia.viol1n.medialink"
-SEARCH_SOURCE_IDS = ("knaben", "limetorrents", "nyaa", "telegram")
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+SEARCH_SOURCE_IDS = ("torbt", "knaben", "limetorrents", "nyaa", "telegram")
+INTERNAL_SETTINGS = {"115_account_verified", "agent_last_movie", "agent_last_tv", "agent_last_anime"}
+# Long-lived title links should survive browsing many short-lived TMDB result pages.
+CACHE_LINKS = ("home:tmdb:*", "mikan:tmdb:*", "tmdb:/find/*", "bgm:*")
+CACHE_PINNED = ("home:local", "home:resource_index", "home:douban")
 DEFAULTS = {
     "openlist_url": "http://127.0.0.1:5244", "openlist_db": "/opt/homebrew/bin/data/data.db",
     "emby_url": "http://127.0.0.1:8096", "emby_keychain_service": "asia.viol1n.openlist-strm-sync.emby",
     "media_root": "/115/infuse", "strm_root": "/115Strm/infuse", "staging_root": "/115/MediaLinkStaging",
     "strm_local": str(Path.home() / "Applications/openlist/strm"), "mount_root": "/115",
     "last_target": "/115/infuse", "nyaa_url": "https://nyaa.si", "proxy": "", "telegram_api_id": "",
-    "knaben_url": "https://api.knaben.org", "limetorrents_url": "https://www.limetorrents.fun",
+    "torbt_url": "https://torbt.cz", "knaben_url": "https://api.knaben.org", "limetorrents_url": "https://www.limetorrents.fun",
     "mikan_url": "https://mikanani.me", "anime_target": "",
     "yts_url": "https://yts.gg", "eztv_url": "https://eztvx.to",
     "poll_seconds": 30,
     "public_access_enabled": False, "public_access_hosts": "",
     "enabled_search_sources": list(SEARCH_SOURCE_IDS), "default_use_tmdb": True,
-    "llm_enabled": False, "llm_base_url": "", "llm_model": "", "llm_use_proxy": False,
-    "magnet_use_proxy": False,
+    "llm_enabled": False, "llm_base_url": OPENAI_BASE_URL, "llm_model": "", "llm_use_proxy": False,
+    "llm_agent_enabled": False, "llm_agent_model": "",
+    "magnet_use_proxy": False, "local_metadata": True,
 }
 
 
@@ -59,10 +65,11 @@ class Vault:
                                 capture_output=True, text=True)
         return result.stdout.rstrip("\n") if result.returncode == 0 else None
 
-    def set(self, name, value):
+    def set(self, name, value, *, create_only=False):
         if self.files is not None:
-            return self.files.set(SERVICE, name, value)
-        result = subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-a", name, "-s", SERVICE,
+            return self.files.set(SERVICE, name, value, create_only=create_only)
+        flags = [] if create_only else ["-U"]
+        result = subprocess.run(["/usr/bin/security", "add-generic-password", *flags, "-a", name, "-s", SERVICE,
                                  "-w", value], capture_output=True)
         if result.returncode:
             raise Problem("无法保存到 macOS Keychain", 503)
@@ -134,6 +141,7 @@ class Store:
               error TEXT,wait_until REAL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS messages(channel_id TEXT,message_id INTEGER,body TEXT NOT NULL,
               tokens TEXT NOT NULL,published TEXT,resources TEXT NOT NULL,PRIMARY KEY(channel_id,message_id));
+            CREATE INDEX IF NOT EXISTS messages_by_date ON messages(published DESC) WHERE published IS NOT NULL;
             CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(tokens,channel_id UNINDEXED,message_id UNINDEXED);
             CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,resource_key TEXT NOT NULL,target TEXT NOT NULL,
               payload TEXT NOT NULL,state TEXT NOT NULL,progress REAL DEFAULT 0,error TEXT,
@@ -145,6 +153,8 @@ class Store:
               PRIMARY KEY(channel_id,message_id));
             CREATE TABLE IF NOT EXISTS metadata_cache(key TEXT PRIMARY KEY,data TEXT NOT NULL,
               updated REAL NOT NULL,expires REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS local_assets(root TEXT NOT NULL,path TEXT NOT NULL,
+              anchor TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(root,path,anchor));
             CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,bangumi_id INTEGER NOT NULL,
               subgroup_id INTEGER,subgroup_name TEXT,title TEXT NOT NULL,poster TEXT,media_type TEXT NOT NULL,
               media_id INTEGER NOT NULL,season_number INTEGER,target TEXT NOT NULL,rules TEXT NOT NULL,
@@ -157,6 +167,7 @@ class Store:
               resource_key TEXT,title TEXT,task_id TEXT,created REAL NOT NULL,PRIMARY KEY(subscription_id,episode));
             CREATE TABLE IF NOT EXISTS home_releases(hash TEXT PRIMARY KEY,item TEXT NOT NULL,published REAL NOT NULL,
               data TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS releases_by_date ON home_releases(published);
             """)
             if "revision" not in {row[1] for row in db.execute("PRAGMA table_info(messages)")}:
                 db.execute("ALTER TABLE messages ADD COLUMN revision REAL DEFAULT 0")
@@ -190,20 +201,19 @@ class Store:
             if variable in os.environ:
                 defaults[key] = os.environ[variable]
         if "MEDIALINK_ENABLED_SEARCH_SOURCES" in os.environ:
-            enabled = list(dict.fromkeys(part.strip() for part in
-                                        os.environ["MEDIALINK_ENABLED_SEARCH_SOURCES"].split(",") if part.strip()))
-            if any(key not in SEARCH_SOURCE_IDS for key in enabled):
-                raise Problem("环境变量包含不支持的搜索来源", 503)
-            defaults["enabled_search_sources"] = enabled
+            defaults["enabled_search_sources"] = [
+                part.strip() for part in os.environ["MEDIALINK_ENABLED_SEARCH_SOURCES"].split(",")
+            ]
         with self.connect() as db:
-            settings = {**defaults, **{r["key"]: json.loads(r["value"])
-                                       for r in db.execute("SELECT * FROM settings")
-                                       if r["key"] in DEFAULTS or r["key"] == "115_account_verified"}}
-        # Retired settings remain in the database for recovery, but never enter current API responses.
-        enabled = settings["enabled_search_sources"]
-        if isinstance(enabled, list):
-            settings["enabled_search_sources"] = list(dict.fromkeys(key for key in enabled
-                                                                    if key in SEARCH_SOURCE_IDS))
+            saved = {r["key"]: json.loads(r["value"]) for r in db.execute("SELECT * FROM settings")
+                     if r["key"] in DEFAULTS or r["key"] in INTERNAL_SETTINGS}
+        settings = {**defaults, **saved}
+        # Ignore retired providers on upgrade. Never re-enable a source the user turned off.
+        settings["enabled_search_sources"] = list(dict.fromkeys(
+            key for key in settings["enabled_search_sources"] if key in SEARCH_SOURCE_IDS
+        ))
+        if "last_target" not in saved and "MEDIALINK_LAST_TARGET" not in os.environ:
+            settings["last_target"] = settings["media_root"]
         return settings
 
     def configure(self, values):
@@ -217,12 +227,23 @@ class Store:
         return {**dict(row), "data": json.loads(row["data"])} if row else None
 
     def cache_metadata(self, key, data, ttl):
+        return self.cache_metadata_batch({key: data}, ttl)
+
+    def cache_metadata_batch(self, entries, ttl):
+        """Publish related snapshots atomically, including the local feed and its private resource references."""
         now = time.time()
+        rows = [(key, json.dumps(data, ensure_ascii=False), now, now+ttl) for key, data in entries.items()]
         with self.connect() as db:
-            db.execute("INSERT OR REPLACE INTO metadata_cache VALUES (?,?,?,?)",
-                       (key, json.dumps(data, ensure_ascii=False), now, now+ttl))
-            db.execute("DELETE FROM metadata_cache WHERE key IN (SELECT key FROM metadata_cache "
-                       "ORDER BY updated DESC LIMIT -1 OFFSET 1000)")
+            db.executemany("INSERT OR REPLACE INTO metadata_cache VALUES (?,?,?,?)", rows)
+            groups = {any(key.startswith(pattern[:-1]) for pattern in CACHE_LINKS)
+                      for key in entries if key not in CACHE_PINNED}
+            for links in groups:
+                patterns = " OR ".join("key GLOB ?" for _ in CACHE_LINKS)
+                pinned = ",".join("?" for _ in CACHE_PINNED)
+                db.execute(f"""DELETE FROM metadata_cache WHERE key IN (
+                    SELECT key FROM metadata_cache WHERE key NOT IN ({pinned}) AND ({patterns}) = ?
+                    ORDER BY expires > ? DESC, updated DESC LIMIT -1 OFFSET ?)""",
+                           (*CACHE_PINNED, *CACHE_LINKS, int(links), now, 2000 if links else 1000))
         return now
 
     def channels(self):
@@ -307,7 +328,13 @@ class Store:
     def record_releases(self, rows, since):
         """Keep torrents seen by the homepage feed (one row per info hash) and drop those older than ``since``."""
         with self.connect() as db:
-            db.executemany("INSERT OR IGNORE INTO home_releases VALUES (?,?,?,?)",
+            # YTS can report a new release as unrated and supply its score later with the same hash.
+            db.executemany("""INSERT INTO home_releases VALUES (?,?,?,?)
+                           ON CONFLICT(hash) DO UPDATE SET data=excluded.data, published=excluded.published
+                           WHERE home_releases.item=excluded.item AND excluded.published>=home_releases.published
+                             AND json_extract(excluded.data,'$.source')='yts'
+                             AND json_extract(excluded.data,'$.rating') IS NOT NULL
+                             AND json_extract(excluded.data,'$.rating') IS NOT json_extract(home_releases.data,'$.rating')""",
                            [(r["hash"], r["item"], r["published"], json.dumps(r, ensure_ascii=False)) for r in rows
                             if r["published"] >= since])
             db.execute("DELETE FROM home_releases WHERE published<?", (since,))

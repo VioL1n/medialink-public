@@ -43,10 +43,41 @@ def test_search_preferences_defaults_catalog_and_restart(settings_client):
         assert store.channels() == []
 
 
+def test_retired_sources_are_ignored_after_upgrade(settings_client, monkeypatch):
+    client, store, _ = settings_client
+    monkeypatch.setenv('MEDIALINK_ENABLED_SEARCH_SOURCES', 'retired, nyaa,retired')
+    assert store.settings()['enabled_search_sources'] == ['nyaa']
+    store.configure({
+        'enabled_search_sources': ['telegram', 'retired', 'nyaa', 'telegram'],
+        'retired_url': 'https://retired.invalid',
+        '115_account_verified': 'sample-account',
+        'agent_last_movie': '/115/infuse/movies',
+    })
+    saved = Store(store.path).settings()
+    assert saved['enabled_search_sources'] == ['telegram', 'nyaa']
+    assert 'retired_url' not in saved
+    assert saved['115_account_verified'] == 'sample-account'
+    assert saved['agent_last_movie'] == '/115/infuse/movies'
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM settings WHERE key='retired_url'").fetchone()[0] == 1
+    response = client.patch('/api/v1/settings', json={'default_use_tmdb': False})
+    assert response.status_code == 200
+    assert response.json()['enabled_search_sources'] == ['telegram', 'nyaa']
+    assert 'retired_url' not in response.json()
+    assert {'retired_url', '115_account_verified', 'agent_last_movie'}.isdisjoint(client.get('/api/v1/settings').json())
+    assert client.patch('/api/v1/settings', json={'115_account_verified': 'other'}).status_code == 422
+    assert client.patch('/api/v1/settings', json={'retired_url': ''}).status_code == 422
+    store.configure({'enabled_search_sources': ['retired']})
+    assert client.get('/api/v1/settings').json()['enabled_search_sources'] == []
+    assert client.post('/api/v1/search', json={'query': 'Movie'}).status_code == 422
+
+
 @pytest.mark.parametrize('values', [
     {'enabled_search_sources': 'nyaa'}, {'enabled_search_sources': None},
     {'enabled_search_sources': ['unknown']}, {'enabled_search_sources': [1]},
     {'enabled_search_sources': [[]]}, {'enabled_search_sources': {'nyaa': True}},
+    {'torbt_url': 'https://user@torbt.example'}, {'torbt_url': 'file:///invalid'},
+    {'torbt_url': 'https://torbt.example/search'}, {'torbt_url': 'https://torbt.example?q=test'},
     {'default_use_tmdb': 'false'}, {'default_use_tmdb': 0}, {'default_use_tmdb': None},
     {'magnet_use_proxy': 'false'}, {'magnet_use_proxy': 1}, {'magnet_use_proxy': None},
 ])

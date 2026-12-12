@@ -23,18 +23,18 @@ function save(s:Subscription){const draft=editing.value;if(!draft)return;act(s,a
 onMounted(()=>{load();timer=window.setInterval(load,15000)})
 onBeforeUnmount(()=>clearInterval(timer))
 </script>
-<template><section>
-  <div class="page-heading"><div><span class="eyebrow">NEW EPISODES, ON THEIR OWN</span><h1>追番订阅<span>.</span></h1><p>订阅的番剧每 30 分钟检查一次，新集自动下载、规范命名并通知 Emby。</p></div><button class="outline" @click="emit('discover')"><Rss :size="16"/>去每日番剧订阅</button></div>
-  <div v-if="error" class="banner error"><AlertCircle :size="18"/><span>{{error}}</span></div>
-  <div v-if="loaded&&!items.length" class="empty-state"><Rss :size="38"/><h3>还没有订阅</h3><p>在“发现 → 每日番剧”选择一部正在播出的番剧，订阅后新集会自动入库。</p><button class="text-button" @click="emit('discover')">去看看今天更新 <ArrowRight :size="15"/></button></div>
+<template><section class="subscriptions-page">
+  <div class="page-heading"><h1>追番订阅</h1><button v-if="items.length||error" class="outline" @click="emit('discover')"><Rss :size="16"/>去每日番剧订阅</button></div>
+  <div v-if="error" class="banner error" role="alert"><AlertCircle :size="18"/><span>{{error}}</span></div>
+  <div v-else-if="loaded&&!items.length" class="empty-state"><Rss :size="38"/><h2>还没有订阅</h2><p>订阅后每 30 分钟检查一次，新集自动入库</p><button class="text-button" @click="emit('discover')">去每日番剧订阅 <ArrowRight :size="15"/></button></div>
   <div class="subscription-list">
     <article v-for="s in items" :key="s.id" class="subscription-card" :class="{paused:!s.enabled}">
       <MediaImage class="subscription-poster" :src="s.poster||undefined" :alt="s.title"/>
       <div class="subscription-body">
-        <div class="subscription-top"><h3>{{s.title}}</h3><span class="subscription-state"><span class="online-dot" :class="{paused:!s.enabled}"/>{{s.enabled?'追更中':'已暂停'}}</span></div>
+        <div class="subscription-top"><h2>{{s.title}}</h2><span class="subscription-state"><span class="online-dot" :class="{paused:!s.enabled}"/>{{s.enabled?'追更中':'已暂停'}}</span></div>
         <p class="subscription-meta">{{s.subgroup_name||'全部字幕组'}} · {{ruleSummary(s.rules)}}<template v-if="s.media_type==='tv'"> · 第 {{s.season_number}} 季</template></p>
         <p class="task-path"><Folder :size="14"/>{{s.target}}</p>
-        <p class="subscription-meta">上次检查：{{checkLabel(s.checked,now)}}<template v-if="s.enabled"> · 下次：{{checkLabel(s.next_check,now)}}</template></p>
+        <p class="subscription-meta">上次检查 {{checkLabel(s.checked,now)}}<template v-if="s.enabled"> · 下次检查 {{checkLabel(s.next_check,now)}}</template></p>
         <p v-if="s.error" class="task-error">{{s.error}}</p>
         <div v-if="s.episodes.length" class="subscription-episodes"><button v-for="e in s.episodes" :key="e.episode" class="episode-chip" :class="episodeStatus(e).tone" :disabled="!e.task_id" :title="e.title" @click="e.task_id&&emit('task',e.task_id)">{{e.episode}}<small>{{episodeStatus(e).label}}</small></button></div>
         <p v-else class="subscription-meta">尚未发现符合规则的单集</p>

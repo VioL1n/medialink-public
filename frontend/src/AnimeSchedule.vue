@@ -42,15 +42,16 @@ watch(()=>props.enabled,value=>{if(value&&!data.value&&!loading.value)load()},{i
 </script>
 <template><div class="anime-schedule">
   <div class="anime-toolbar">
-    <div class="filter-options anime-days" role="tablist" aria-label="放送星期"><button v-for="d in days" :key="d.weekday" class="filter-chip" :class="{active:d.weekday===day}" role="tab" :aria-selected="d.weekday===day" @click="day=d.weekday">{{d.label}}<small>{{d.items.length}}</small></button></div>
+    <div class="anime-days" role="tablist" aria-label="放送星期"><button v-for="d in days" :key="d.weekday" class="filter-chip" :class="{active:d.weekday===day}" role="tab" :aria-selected="d.weekday===day" @click="day=d.weekday">{{d.label}}<small>{{d.items.length}}</small></button></div>
     <div class="anime-season"><select v-if="data?.seasons.length" :value="season" aria-label="番剧季度" @change="changeSeason(($event.target as HTMLSelectElement).value)"><option v-for="s in data.seasons" :key="s.year+s.season" :value="`${s.year}-${s.season}`">{{s.year}} {{s.season}}季</option></select><button class="icon-button" :disabled="loading" aria-label="从蜜柑计划刷新" @click="load(true)"><RefreshCw :size="15" :class="{spin:loading}"/></button></div>
   </div>
-  <div v-if="notice" class="cinema-notice anime-notice"><span>{{notice}}</span><button @click="emit('subscriptions')">查看追番订阅</button><button @click="notice=''">关闭</button></div>
-  <div v-if="error||data?.error" class="cinema-notice"><span>{{error||('暂时无法更新：'+data?.error)}}<template v-if="data?.updated">，正在显示 {{updatedLabel(data.updated,Date.now())}} 的内容</template></span><button :disabled="loading" @click="load(true)">重试</button></div>
+  <div v-if="notice" class="cinema-notice anime-notice" role="status"><span>{{notice}}</span><button @click="emit('subscriptions')">查看追番订阅</button><button @click="notice=''">关闭</button></div>
+  <div v-if="error||data?.error" class="cinema-notice" role="alert"><span>{{error||('暂时无法更新：'+data?.error)}}<template v-if="data?.updated">，正在显示 {{updatedLabel(data.updated,Date.now())}} 的内容</template></span><button :disabled="loading" @click="load(true)">重试</button></div>
+  <p v-else-if="data?.stale" class="discovery-caption" role="status">番表来自缓存<template v-if="data.updated"> · {{updatedLabel(data.updated)}}</template></p>
   <div v-if="items.length" class="poster-grid anime-grid">
     <div v-for="item in items" :key="item.id" class="anime-card">
-      <button class="poster-card" :title="item.title" @click="open(item)"><div class="poster-cover"><MediaImage :src="item.poster||undefined" :alt="item.title"/><span v-if="item.subscribed" class="anime-badge"><Check :size="11"/>已订阅</span></div><h3>{{item.title}}</h3><p><span>{{item.updated?item.updated.slice(5).replace('-','/')+' 更新':'暂无更新'}}</span><span>{{item.media?'TMDB':'搜索资源'}}</span></p></button>
-      <button class="anime-subscribe" :class="{done:item.subscribed}" @click="subscribing=item"><Rss :size="13"/>{{item.subscribed?'再订阅其他字幕组':'订阅'}}</button>
+      <button class="poster-card" :title="item.title" @click="open(item)"><div class="poster-cover"><MediaImage :src="item.poster||undefined" :alt="item.title" aria-hidden="true"/><span v-if="item.subscribed" class="anime-badge"><Check :size="11"/>已订阅</span></div><h3>{{item.title}}</h3><p><span>{{item.updated?item.updated.slice(5).replace('-','/')+' 更新':'暂无更新'}}</span><span v-if="!item.media">搜索资源</span></p></button>
+      <button class="anime-subscribe" :class="{done:item.subscribed}" @click="subscribing=item"><Rss :size="13"/>{{item.subscribed?'订阅其他字幕组':'订阅'}}</button>
     </div>
   </div>
   <div v-else-if="loading" class="cinema-loading"><Loader2 class="spin" :size="24"/>正在从蜜柑计划获取番表</div>

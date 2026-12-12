@@ -1,60 +1,48 @@
-# 发布检查与验证记录
+# 发布检查清单
 
-此公开版本从独立初始提交开始，不包含原私有仓库的旧提交、分支或 PR 引用。原仓库、原始截图与清理前代码由维护者私有保留。忽略规则不会清除已提交的历史；未来若误提交真实凭据，应先撤销或轮换，再处理历史。
+## 代码与隐私
 
-## 隐私清理
+- 确认仓库的许可范围，检查依赖、图片、字体、TMDB 标识和第三方资料的使用条件。
+- 核对新提交、历史记录与截图中是否包含账号、提取码、二维码、访问链接、私人路径或真实媒体清单。发现已泄露的凭据时，先撤销或轮换。
+- 只提交示例配置 `.env.example` 和 `.env.existing.example`。排除实际环境文件、Cookie、会话、密钥、数据库及其 WAL、SHM、备份、日志、STRM 和本地元数据缓存。
+- 检查容器构建上下文。特别注意 `vault/` 下的 `master.key` 和 `credentials.enc`，两者都应保留在受保护的数据卷内。
+- Mac 的启动配置由 `scripts/start.sh` 按当前用户生成。请勿提交个人启动配置。
 
-- 原生 STRM 默认目录按当前用户主目录计算；Emby 钥匙串账号回退使用当前用户名称，不再包含作者机器用户名。
-- 旧 LaunchAgent plist 是明确标注的示例模板，安装时应使用 `scripts/start.sh` 按实际路径生成。
-- 文档、页面与测试中的个人域名改为保留示例域名，私人绝对路径改为明确示例。正常作者署名与应用命名空间保留。
-- 初始隐私清理移除一张含个人目录的截图。后续复查又移除包含旧来源界面或个人域名示例的设置截图；保留图片经过本地查看及常见文本/EXIF 元数据检查。本次候选采用新的无父节点初始提交，旧截图和先前公开提交不进入当前分支祖先；私有备份保留原版。GitHub 的旧 SHA、缓存以及他人副本需要另行核验，不能仅凭分支替换就宣称已彻底消失。
-- 历史验收文档中的生产任务/索引状态、具体备份文件名已移除，保留技术说明与测试方法。
-- 网页测试样本中残留的请求验证字段改为固定假值，不使用捕获的验证内容。
-- 发布文件列表与常见秘密形态检查没有发现 `.env`、真实数据库、Cookie 导出、登录会话、私钥或日志。此类启发式检查不能保证发现所有秘密；本次没有读取真实钥匙串、业务数据库或账号配置。
-
-## 部署方案与必要适配
-
-[Mac 小白教程](DEPLOYMENT.md) 使用原生 Keychain 与 launchd；[Docker 三应用教程](DOCKER.md) 使用 MediaLink、OpenList、Emby 与四个持久化命名卷。容器没有默认密码，默认只发布本机回环端口，115 授权与挂载、Emby 媒体库仍需用户自行配置。
-
-Docker 相关代码与权限设计：
-
-- 原生默认仍是 Keychain；仅显式设置 `MEDIALINK_VAULT_BACKEND=file` 才启用文件后端。环境变量提供容器默认设置，已保存配置优先。
-- 文件凭据使用 Fernet 密文、0700 目录与 0600 文件、文件锁、原子替换及 fsync；拒绝凭据文件符号链接，文件损坏或密文/主密钥缺失时停止。主密钥与密文同卷，整卷或备份泄露时可被解密，必须整体保护。
-- CLI 通过交互输入初始化密码并拒绝覆盖。容器关闭网页初始化；原生本机检查、登录、Cookie 和 Origin 保护没有放宽。没有迁移真实凭据。
-- MediaLink 只读共享 OpenList 整个数据库目录及 WAL/SHM，使用规范化的 `mode=ro` SQLite URI，不使用 `immutable=1`；STRM 只读共享给 MediaLink 与 Emby。
-- 生产安装不包含交互浏览器与抓取会话；Playwright 仅保留在开发依赖中，用于其他功能的隔离浏览器回归。没有使用 privileged、host 网络或 Docker socket。
-- `.dockerignore` 采用构建输入允许列表，并排除真实数据、凭据、缓存、浏览器会话、图片与备份。
-
-## 实际验证
-
-- 初始公开版包含 142 个文件、27 张图片；相对文档链接、命令语法、Python 语法和 plist 格式检查通过。
-- 初始公开版 111 项相关后端测试通过，包含可移植目录、当前用户回退、认证、设置、SQLite 连接与容器凭据回归。网页样本清理后另有 29 项番剧相关测试通过。
-- 初始公开版前端 29 项测试、Vue 类型检查和生产构建通过；Ruff、Compose 配置解析与 `git diff --check` 通过。
-- 初始公开版的 MediaLink Linux ARM64 镜像构建成功。此前 Docker 适配阶段也完成了 OpenList ARM64 派生镜像构建。
-- 适配阶段完整后端运行 581 项通过、23 项浏览器测试跳过；1 项 libtorrent 回环测试受沙箱端口限制，授权后隔离重跑通过。补充凭据丢失保护后，40 项相关回归通过。
-- 适配阶段使用无网络、假密码与临时卷，验证了 UID 1001、新卷权限、Linux 依赖导入、静态页面、凭据重读、CLI 初始化、登录及拒绝网页初始化，以及跨容器只读 SQLite WAL/SHM。测试资源已清理。
-- 实际导出并检查 Docker 构建上下文，仅包含 60 个允许的源码/构建输入，约 831 KB，不含宿主虚拟环境或私人运行数据。
-
-最新源码精简版的检查：
-
-- 当前发布树包含 131 个文件、21 张保留截图；来源名称与专属域名残留扫描为零，图片已重新本地查看。
-- 完整后端与隔离浏览器测试 **581 项通过**，其中 23 项为浏览器回归；使用临时数据库、假凭据与模拟来源，包含独立首页空状态、四个搜索来源、旧设置兼容及 115 账号校验状态保护。
-- 前端 **28 项测试**、类型检查、生产构建、Ruff、锁文件一致性、生产依赖树、Compose 配置、文档链接/命令语法与差异空白检查通过。
-- Playwright 仅在开发依赖中，原生安装脚本不再下载 Chromium；此次未重新构建 Docker 镜像，也未使用真实账号执行入库或播放。
-
-以上结果不能代替真实账号验收。115 登录与入库、实际 OpenList STRM 输出、Emby 刷新与播放、播放器能否访问具体 STRM URL、AMD64 运行、硬件转码与公网访问，仍未在本次使用真实数据验证。健康接口通过只说明服务就绪。
-
-## 后续维护
-
-仓库没有 `LICENSE`，本次未代选许可证。公开可读不代表获得任意修改、商用或再分发许可；维护者还应核对依赖、TMDB 标识、截图和第三方资料的使用要求。
-
-以后提交前检查文件列表与忽略规则，不要把秘密值打印到日志：
+在项目根目录核对本次变更。忽略规则对已跟踪的文件无效。
 
 ```sh
 git status --short
-git ls-files
+git diff --cached --stat
 git ls-files --others --exclude-standard
 git diff --check
+git diff --cached --check
 ```
 
-不要提交 `.env*`（示例除外）、Cookie/Token、Telegram Session、钥匙串/主密钥、SQLite 及其旁文件、浏览器登录会话、运行数据、日志、STRM 输出、备份或私人媒体清单。备份与恢复以相应部署教程为准。
+## 构建与回归
+
+在独立目录构建前端，避免替换运行中的页面。下列命令需要 Python 3.12、uv、Node.js 和 npm。Playwright 属于开发依赖，只有浏览器集成测试需要安装 Chromium。
+
+```sh
+uv sync --frozen
+.venv/bin/ruff check backend tests
+.venv/bin/python -m playwright install chromium
+preview="$(mktemp -d)"
+(cd frontend && npm ci && npm test && npm run build -- --outDir "$preview")
+MEDIALINK_BROWSER_TESTS=1 MEDIALINK_TEST_FRONTEND_DIST="$preview" .venv/bin/python -m pytest -q
+docker compose --env-file .env.example config --quiet
+docker compose --env-file .env.existing.example -f docker-compose.existing.yml config --quiet
+```
+
+## 生成可交付的 Compose 压缩包
+
+在 Git 工作区运行 `python3 scripts/package_compose.py`，得到 `dist/MediaLink-Compose.zip` 和 SHA256。打包器使用当前工作区的文件内容，前后端源码按 Git 已跟踪路径和文件类型筛选，部署入口、配置样例与构建清单单独列出。新增模块时先确认它们进入清单。请核对压缩包中包含的源码和自定义地址是否适合交付，并确认分发范围。
+
+在全新目录解压 ZIP，确保不依赖本机的 `.env`、镜像标签或私有仓库。使用独立的 `COMPOSE_PROJECT_NAME` 和端口，测试 `sh start.sh`、重复启动和独立部署入口 `sh start.sh --existing`。验证后仅分发原 ZIP。不要重压缩装有真实参数和备份的安装目录。
+
+## 部署验收
+
+- 按 [Mac 原生部署](DEPLOYMENT.md) 在独立账号下验证首次设置密码、登录、重启和恢复备份。检查 OpenList 数据库位置与 STRM 输出路径。
+- 按 [Docker 部署](DOCKER.md) 使用独立项目名和新卷，确认容器内用户权限、终端初始化、网页初始化限制，以及重启后的凭据读取。
+- 验证 MediaLink 能只读访问 OpenList 的 SQLite 数据库及 WAL、SHM，能在共享 STRM 目录写入本地资料，Emby 对该目录只有读取权限。
+- 确认健康接口返回 200，未登录访问设置接口返回 401。用模拟来源验证搜索、预览和命名，避免向第三方发送私人关键词。
+- 实际入库验收需要经授权的测试账号和媒体。检查 115 入库、文件选择与命名、OpenList 生成 STRM、NFO 和图片恢复、Emby 刷新和播放。记录测试平台、版本及尚未覆盖的环节。

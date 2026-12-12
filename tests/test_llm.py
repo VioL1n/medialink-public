@@ -5,9 +5,10 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from medialink.agent_intent import AgentIntent
 from medialink.app import create_app
 from medialink.core import Problem, Store
-from medialink.llm import NamingLLM, validate_suggestions
+from medialink.llm import NamingLLM, key_for_origin, validate_suggestions
 from medialink.naming import build_plan, file_id, model_candidates
 from medialink.worker import Worker
 from test_medialink import MemoryVault, authenticate, drive, new_worker
@@ -15,7 +16,8 @@ from test_naming import MOVIE, TV, add_naming, enable_rename, plan
 
 pytest_plugins = ['test_medialink']
 API_KEY = 'test-llm-key-never-return'
-URL = 'https://example.test/prefix/compatible-mode/v1'
+OPENAI = 'https://api.openai.com/v1'
+URL = 'https://example.test/prefix/v1'
 
 
 def configure(store, vault):
@@ -32,10 +34,61 @@ def llm_client(store):
         yield client, store, vault
 
 
+def test_agent_settings_independent_switch_model_override_and_shared_key(llm_client):
+    client, store, vault = llm_client
+    settings = client.get('/api/v1/settings').json()
+    assert settings['llm_agent_enabled'] is False and settings['llm_agent_configured'] is False
+    assert settings['llm_agent_model'] == ''
+    result = client.patch('/api/v1/settings', json={
+        'llm_agent_enabled': True, 'llm_agent_model': '  chat-id ', 'llm_base_url': URL, 'llm_api_key': API_KEY,
+    })
+    assert result.is_success and API_KEY not in result.text
+    assert result.json()['llm_agent_model'] == store.settings()['llm_agent_model'] == 'chat-id'
+    assert result.json()['llm_agent_enabled'] and result.json()['llm_agent_configured']
+    assert not result.json()['llm_enabled'] and not result.json()['llm_configured']
+    assert client.patch('/api/v1/settings', json={'llm_enabled': True}).status_code == 422
+    assert client.patch('/api/v1/settings', json={'llm_agent_model': ''}).status_code == 422
+    saved = client.patch('/api/v1/settings', json={'llm_agent_model': '', 'llm_model': 'shared', 'llm_enabled': True})
+    assert saved.json()['llm_agent_configured'] and saved.json()['llm_configured']
+    assert client.patch('/api/v1/settings', json={'llm_base_url': OPENAI}).status_code == 422
+    cleared = client.patch('/api/v1/settings', json={'llm_api_key': None}).json()
+    assert not any(cleared[name] for name in (
+        'llm_agent_enabled', 'llm_enabled', 'llm_agent_configured', 'llm_configured', 'llm_key_saved'))
+    assert vault.get('llm-api-key') is None
+
+
+@pytest.mark.parametrize('override', ['', 'assistant-model'])
+def test_agent_check_uses_saved_connection_and_does_not_search(llm_client, monkeypatch, override):
+    client, store, vault = llm_client
+    configure(store, vault)
+    store.configure({'llm_agent_model': override, 'llm_use_proxy': True, 'proxy': 'socks5://127.0.0.1:7890'})
+    app = client.app.state
+    app.search_engine.execute = AsyncMock()
+
+    def handler(request):
+        assert str(request.url) == URL + '/chat/completions'
+        assert request.headers['authorization'] == 'Bearer ' + API_KEY
+        body = json.loads(request.content)
+        assert body['model'] == (override or 'test-model')
+        assert body['response_format'] == {'type': 'json_object'}
+        assert json.loads(body['messages'][1]['content']) == {'text': '搜索《星际穿越》，只要 4K', 'context': {}}
+        intent = {'action': 'search', 'title': '星际穿越', 'filters': {'quality': '2160p', 'strict': ['quality']}}
+        return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(intent)}}]})
+
+    options = install_transport(monkeypatch, handler)
+    assert client.post('/api/v1/agent/check').json()['ok']
+    assert len(options) == 1 and options[0]['proxy'] == 'socks5://127.0.0.1:7890'
+    app.search_engine.execute.assert_not_awaited()
+    assert not store.tasks() and not store.settings()['llm_agent_enabled']
+    app.llm.agent_intent = AsyncMock(return_value=AgentIntent(action='ingest'))
+    assert client.post('/api/v1/agent/check').status_code == 502
+
+
 def test_llm_settings_defaults_save_normalize_preserve_clear_restart(llm_client):
     client, store, vault = llm_client
     settings = client.get('/api/v1/settings').json()
     assert settings['llm_enabled'] is False and settings['llm_use_proxy'] is False
+    assert settings['llm_base_url'] == settings['llm_openai_base_url'] == OPENAI
     assert settings['llm_key_saved'] is False and settings['llm_configured'] is False
     body = {'llm_enabled': True, 'llm_base_url': '  ' + URL + '/  ', 'llm_model': ' test-model ', 'llm_api_key': API_KEY}
     result = client.patch('/api/v1/settings', json=body)
@@ -44,12 +97,12 @@ def test_llm_settings_defaults_save_normalize_preserve_clear_restart(llm_client)
     assert result.json()['llm_base_url'] == URL
     assert result.json()['llm_model'] == 'test-model'
     assert result.json()['llm_configured'] and result.json()['llm_key_saved']
-    assert vault.get('llm-api-key') == API_KEY
+    assert key_for_origin(vault.get('llm-api-key'), URL) == API_KEY
     with store.connect() as db:
         rows = db.execute('SELECT * FROM settings').fetchall()
     assert API_KEY not in str([dict(row) for row in rows])
     assert client.patch('/api/v1/settings', json={'llm_api_key': '', 'llm_model': 'new-model'}).status_code == 200
-    assert vault.get('llm-api-key') == API_KEY
+    assert key_for_origin(vault.get('llm-api-key'), URL) == API_KEY
     with TestClient(create_app(Store(store.path), vault, start_workers=False)) as restarted:
         restarted.post('/api/v1/auth/login', json={'password': 'test-password-123'})
         assert restarted.get('/api/v1/settings').json()['llm_configured']
@@ -59,12 +112,90 @@ def test_llm_settings_defaults_save_normalize_preserve_clear_restart(llm_client)
     assert vault.get('llm-api-key') is None
 
 
+@pytest.mark.parametrize('fields,expected', [
+    ({}, OPENAI),
+    ({'llm_base_url': 'https://api.openai.com/'}, OPENAI),
+    ({'llm_base_url': 'https://API.OPENAI.COM:443/v1/'}, OPENAI),
+    ({'llm_base_url': URL + '//'}, URL),
+    ({'llm_base_url': 'http://127.0.0.1:8080/api/'}, 'http://127.0.0.1:8080/api'),
+])
+def test_check_uses_official_or_custom_chat_completions(llm_client, monkeypatch, fields, expected):
+    client, _, _ = llm_client
+    result = client.patch('/api/v1/settings', json={
+        **fields, 'llm_enabled': True, 'llm_model': 'model-id', 'llm_api_key': API_KEY,
+    })
+    assert result.status_code == 200 and result.json()['llm_base_url'] == expected
+    assert result.json()['llm_configured']
+
+    def handler(request):
+        assert request.method == 'POST' and str(request.url) == expected + '/chat/completions'
+        assert request.headers['authorization'] == 'Bearer ' + API_KEY
+        body = json.loads(request.content)
+        assert set(body) == {'model', 'stream', 'messages', 'response_format'}
+        assert body['model'] == 'model-id' and body['stream'] is False
+        return httpx.Response(200, json=response_for([{'id': '0' * 24, 'episode_number': 2}]))
+
+    options = install_transport(monkeypatch, handler)
+    assert client.post('/api/v1/llm/check', json={}).json()['ok']
+    assert len(options) == 1
+
+
+def test_failed_provider_switch_keeps_the_previous_secret(llm_client, monkeypatch):
+    client, store, vault = llm_client
+    configure(store, vault)
+
+    def fail(values):
+        raise Problem('设置保存失败', 503)
+
+    monkeypatch.setattr(store, 'configure', fail)
+    response = client.patch('/api/v1/settings', json={'llm_base_url': OPENAI, 'llm_api_key': 'replacement-key'})
+    assert response.status_code == 503
+    assert store.settings()['llm_base_url'] == URL
+    assert vault.get('llm-api-key') == API_KEY
+
+
+def test_restoring_an_older_database_does_not_send_the_new_key_to_an_old_host(llm_client, monkeypatch):
+    client, store, vault = llm_client
+    configure(store, vault)
+    assert client.patch('/api/v1/settings', json={'llm_base_url': OPENAI, 'llm_api_key': 'new-key'}).is_success
+    store.configure({'llm_base_url': URL})
+    calls = install_transport(monkeypatch, lambda request: httpx.Response(401))
+    assert client.post('/api/v1/llm/check').status_code == 503
+    assert not calls
+    assert not client.get('/api/v1/settings').json()['llm_configured']
+    assert client.patch('/api/v1/settings', json={'default_use_tmdb': False}).is_success
+
+
+def test_endpoint_switch_never_silently_reuses_saved_key(llm_client):
+    client, store, vault = llm_client
+    configure(store, vault)
+    for url in (OPENAI, 'http://example.test/v1', 'https://example.test:8443/v1'):
+        result = client.patch('/api/v1/settings', json={'llm_base_url': url, 'llm_api_key': ' '})
+        assert result.status_code == 422 and API_KEY not in result.text
+        assert store.settings()['llm_base_url'] == URL and vault.get('llm-api-key') == API_KEY
+    same_origin = client.patch('/api/v1/settings', json={'llm_base_url': 'https://example.test:443/v2'})
+    assert same_origin.status_code == 200 and vault.get('llm-api-key') == API_KEY
+    switched = client.patch('/api/v1/settings', json={'llm_base_url': OPENAI, 'llm_api_key': 'replacement-key'})
+    assert switched.status_code == 200 and 'replacement-key' not in switched.text
+    assert store.settings()['llm_base_url'] == OPENAI
+    assert key_for_origin(vault.get('llm-api-key'), OPENAI) == 'replacement-key'
+    assert client.patch('/api/v1/settings', json={'llm_base_url': URL}).status_code == 422
+    cleared = client.patch('/api/v1/settings', json={'llm_base_url': URL, 'llm_api_key': None})
+    assert cleared.status_code == 200 and not cleared.json()['llm_enabled']
+    assert store.settings()['llm_base_url'] == URL and vault.get('llm-api-key') is None
+
+
 @pytest.mark.parametrize('body', [
     {'llm_enabled': True}, {'llm_enabled': 1}, {'llm_use_proxy': 'false'},
+    {'llm_agent_enabled': True}, {'llm_agent_enabled': 1}, {'llm_agent_model': 'bad model'},
+    {'llm_agent_model': []}, {'llm_agent_model': 'x' * 201}, {'llm_agent_configured': True},
     {'llm_base_url': 'https://user:secret@example.test/v1'},
     {'llm_base_url': 'https://example.test/v1?api_key=secret'},
     {'llm_base_url': 'https://example.test/v1#secret'}, {'llm_base_url': 'ftp://example.test'},
     {'llm_base_url': 'https://example.test/v1/chat/completions'},
+    {'llm_base_url': 'https://api.openai.com/v1/chat/completions/'},
+    {'llm_base_url': 'https://api.openai.com/v1?'}, {'llm_base_url': 'https://@example.test/v1'},
+    {'llm_openai_base_url': URL},
     {'llm_base_url': 'https://example.test:bad/v1'}, {'llm_base_url': 'https://example.test/a b'},
     {'llm_base_url': None}, {'llm_model': 'model with space'}, {'llm_model': []},
     {'llm_api_key': 'test\nsecret'}, {'llm_api_key': ['test-secret']}, {'llm_api_key': True},

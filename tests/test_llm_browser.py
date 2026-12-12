@@ -2,6 +2,7 @@ import os
 from unittest.mock import AsyncMock
 
 import pytest
+from medialink.llm import key_for_origin
 from medialink.naming import build_plan, file_id
 from playwright.sync_api import expect, sync_playwright
 from test_naming import TV
@@ -9,6 +10,38 @@ from test_settings_browser import sign_in
 
 pytest_plugins = ['test_settings_browser', 'test_medialink']
 pytestmark = pytest.mark.skipif(os.environ.get('MEDIALINK_BROWSER_TESTS') != '1', reason='requires Chromium and isolated frontend build')
+
+
+def test_agent_settings_link_override_and_detection_without_naming(browser_app):
+    base, app, store, _ = browser_app
+    app.state.llm.check_agent = AsyncMock(return_value={'ok': True, 'message': '入库助手检测成功'})
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={'width': 390, 'height': 844})
+        sign_in(page, base, setup=True)
+        page.goto(base+'/#/settings?agent=1')
+        page.reload()
+        expect(page.get_by_role('tab', name='服务连接')).to_have_attribute('aria-selected', 'true')
+        enabled = page.get_by_label('启用首页入库助手', exact=True)
+        expect(enabled).not_to_be_checked()
+        enabled.check()
+        page.get_by_label('入库助手模型（可选）', exact=True).fill('agent-id')
+        page.get_by_label('大模型 API Key', exact=True).fill('browser-secret')
+        page.get_by_role('button', name='保存大模型配置', exact=True).click()
+        expect(page.get_by_text('大模型配置已保存', exact=True)).to_be_visible()
+        assert store.settings()['llm_agent_enabled'] and store.settings()['llm_agent_model'] == 'agent-id'
+        assert not store.settings()['llm_enabled']
+        expect(page.get_by_role('button', name='检测大模型', exact=True)).to_be_disabled()
+        detect = page.get_by_role('button', name='检测入库助手', exact=True)
+        detect.click()
+        expect(page.get_by_text('入库助手检测成功', exact=True)).to_be_visible()
+        app.state.llm.check_agent.assert_awaited_once()
+        page.get_by_role('button', name='清除大模型密钥', exact=True).click()
+        expect(enabled).not_to_be_checked()
+        expect(detect).to_be_disabled()
+        assert not store.settings()['llm_agent_enabled']
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        browser.close()
 
 
 def test_llm_settings_save_check_preserves_other_drafts_and_mobile_layout(browser_app):
@@ -26,7 +59,19 @@ def test_llm_settings_save_check_preserves_other_drafts_and_mobile_layout(browse
         page.get_by_role('tab', name='服务连接').click()
         expect(page.get_by_label('启用大模型辅助命名', exact=True)).not_to_be_checked()
         expect(page.get_by_label('大模型使用应用代理', exact=True)).not_to_be_checked()
-        page.get_by_label('大模型 Base URL', exact=True).fill('https://example.test/compatible-mode/v1/')
+        service = page.get_by_role('combobox', name='大模型服务')
+        url = page.get_by_label('大模型 Base URL', exact=True)
+        expect(service).to_have_value('openai')
+        expect(url).to_have_value('https://api.openai.com/v1')
+        expect(url).not_to_be_editable()
+        service.select_option(label='自定义（OpenAI 兼容）')
+        expect(url).to_be_editable()
+        expect(url).to_have_value('')
+        url.fill('https://example.test/prefix/v1/')
+        service.select_option(label='OpenAI 官方')
+        expect(url).to_have_value('https://api.openai.com/v1')
+        service.select_option('custom')
+        expect(url).to_have_value('https://example.test/prefix/v1/')
         page.get_by_label('大模型名称', exact=True).fill('test-model')
         page.get_by_label('大模型 API Key', exact=True).fill('browser-test-llm-secret')
         page.get_by_label('启用大模型辅助命名', exact=True).check()
@@ -35,7 +80,7 @@ def test_llm_settings_save_check_preserves_other_drafts_and_mobile_layout(browse
         assert store.settings()['llm_enabled'] and store.settings()['proxy'] == ''
         assert set(patches[-1]) == {'llm_enabled', 'llm_base_url', 'llm_model', 'llm_use_proxy', 'llm_api_key'}
         expect(page.get_by_label('大模型 API Key', exact=True)).to_have_value('')
-        expect(page.get_by_label('大模型 Base URL', exact=True)).to_have_value('https://example.test/compatible-mode/v1')
+        expect(url).to_have_value('https://example.test/prefix/v1')
         # Detection uses saved values and cannot overwrite a model draft or unrelated proxy draft.
         page.get_by_label('大模型名称', exact=True).fill('draft-model')
         page.get_by_role('button', name='检测大模型', exact=True).click()
@@ -54,6 +99,48 @@ def test_llm_settings_save_check_preserves_other_drafts_and_mobile_layout(browse
         assert not store.settings()['llm_enabled']
         expect(page.get_by_label('大模型名称', exact=True)).to_have_value('draft-model')
         assert not errors
+        browser.close()
+
+
+def test_existing_custom_endpoint_and_switch_to_official(browser_app):
+    base, app, store, _ = browser_app
+    custom = 'https://example.test/gateway/v1'
+    store.configure({'llm_enabled': True, 'llm_base_url': custom, 'llm_model': 'old-model'})
+    app.state.llm.vault.set('llm-api-key', 'original-key')
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={'width': 390, 'height': 844})
+        sign_in(page, base, setup=True)
+        connections = page.get_by_role('tab', name='服务连接')
+        connections.click()
+        service = page.get_by_role('combobox', name='大模型服务')
+        url = page.get_by_label('大模型 Base URL', exact=True)
+        key = page.get_by_label('大模型 API Key', exact=True)
+        expect(service).to_have_value('custom')
+        expect(url).to_have_value(custom)
+        key.fill('unsaved-custom-key')
+        url.fill('https://other.test/v1')
+        expect(key).to_have_value('')
+        key.fill('different-draft-key')
+        service.select_option('openai')
+        expect(key).to_have_value('')
+        expect(url).to_have_value('https://api.openai.com/v1')
+        expect(page.get_by_text('服务地址已变更', exact=False)).to_be_visible()
+        assert not key.evaluate('input => input.checkValidity()')
+        assert store.settings()['llm_base_url'] == custom
+        page.get_by_label('大模型名称', exact=True).fill('new-model')
+        key.fill('official-test-key')
+        page.get_by_role('button', name='保存大模型配置').click()
+        expect(page.get_by_text('大模型配置已保存', exact=True)).to_be_visible()
+        assert key_for_origin(app.state.llm.vault.get('llm-api-key'), url.input_value()) == 'official-test-key'
+        page.reload()
+        connections.click()
+        expect(service).to_have_value('openai')
+        expect(url).to_have_value('https://api.openai.com/v1')
+        expect(url).not_to_be_editable()
+        expect(key).to_have_value('')
+        expect(page.get_by_label('大模型名称', exact=True)).to_have_value('new-model')
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
         browser.close()
 
 

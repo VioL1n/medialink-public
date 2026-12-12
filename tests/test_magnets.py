@@ -315,7 +315,7 @@ async def test_resolver_validation_and_cleanup(store, monkeypatch, issue):
             return 100
 
     info = SimpleNamespace(info_hashes=lambda: SimpleNamespace(v1="b" * 40 if issue == "hash" else HASH),
-                           files=Storage, name=lambda: "片子")
+                           layout=Storage, name=lambda: "片子")
     handle = SimpleNamespace(torrent_file=lambda: None if issue == "timeout" else info,
                              status=lambda: SimpleNamespace(errc=SimpleNamespace(value=lambda: 0)))
 
@@ -333,13 +333,15 @@ async def test_resolver_validation_and_cleanup(store, monkeypatch, issue):
             pass
 
     monkeypatch.setattr(lt, "session", Session)
-    previews = MagnetPreviews(store, budget=0.02)
+    # Thread scheduling during setup must not turn a validation case into a timeout.
+    previews = MagnetPreviews(store, budget=0.25 if issue == "timeout" else 2)
     if issue == "padding":
         data = await previews.preview(MAGNET)
         assert len(data["files"]) == 1 and data["files"][0]["path"] == "片子/movie.mkv"
     else:
-        with pytest.raises(Problem):
+        with pytest.raises(Problem) as error:
             await previews.preview(MAGNET)
+        assert error.value.code == (502 if issue == "timeout" else 422)
         assert previews.cached("magnet:" + HASH) is None
     assert cleaned == [handle]
     await previews.close()

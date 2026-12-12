@@ -2,6 +2,20 @@
 
 本方案用仓库根目录的 [docker-compose.yml](../docker-compose.yml) 启动 **三个应用**。OpenList 自带 Strm 驱动，不需要另加 STRM 应用。Compose 负责构建、网络与持久化；115 授权、挂载、媒体库和 API Key 仍需首次手动配置。
 
+## 快速开始
+
+安装并启动 Docker 后，[下载最新版 ZIP](https://github.com/VioL1n/medialink-public/archive/refs/heads/main.zip) 并完整解压。若已拿到 `MediaLink-Compose.zip`，直接解压即可。进入含有 `docker-compose.yml` 和 `start.sh` 的目录。新装一整套用下列命令。已有 OpenList 和 Emby 请直接看 [独立部署](#已有-openlist-和-emby)。
+
+```sh
+sh start.sh
+```
+
+Mac 也可双击 `start.command`。Windows 使用 Docker Desktop 的 Linux 容器模式，双击 `start.cmd` 或在 PowerShell 中运行 `.\start.cmd`。
+
+脚本会检查 Compose 配置，构建并启动容器，等 MediaLink 健康后检查网页、未登录接口保护、OpenList 数据库结构、STRM 目录权限和同组服务的公开接口。随后按提示设置 MediaLink 密码，打开终端列出的地址。已有密码会保留。无交互终端时按[第 4 节](#4-初始化-medialink-密码)另行初始化。配置入库请继续[第 5 节](#5-配置-openlist115-与-strm)。
+
+**已有同名项目时请先确认数据归属。** 默认 Compose 项目名为 `medialink`，即使换目录也会复用同名容器和卷。若要并行安装另一套，先复制 `.env.example` 为 `.env`，设置不同的 `COMPOSE_PROJECT_NAME` 和三个宿主机端口。升级原部署则保留原项目名。脚本不覆盖现有配置文件。
+
 容器和原有 Mac 安装使用不同的数据位置，本方案不会自动读取宿主机钥匙串、OpenList 数据库或个人媒体目录。不要把现有真实数据目录直接覆盖到新卷。
 
 ## 1. 安装条件与支持范围
@@ -13,24 +27,50 @@ docker version
 docker compose version
 ```
 
-需要能运行 Linux 容器的 Docker 引擎与支持 Compose Specification 的 Compose V2 或更新版本。锁文件有 Linux `amd64`、`arm64` 的 Python 3.12/libtorrent 轮子；本方案已在 **Linux ARM64 引擎**构建验证，AMD64 尚未实机验证。Mac 可通过 Docker 的 Linux 虚拟机使用此方案，不依赖宿主机 Python、uv 或 Node.js。
+需要能运行 Linux 容器的 Docker 引擎、BuildKit，以及支持 `docker compose up --wait --wait-timeout` 的 Compose。支持 Linux `amd64` 和 `arm64`，无需宿主机 Python、uv 或 Node.js。安装时需要访问 Docker Hub、GHCR、Debian 软件源、PyPI 和 npm。镜像在本机构建，不能只复制一个 YAML 文件。
 
-容器版本支持发现、Knaben/LimeTorrents/Nyaa/Telegram 搜索、115 入库、命名及 STRM/Emby 流程。首页由已同步 Telegram 频道、YTS、EZTV 与蜜柑计划聚合，需要用户配置自己的 TMDB 凭据。生产镜像不安装桌面、VNC 或 Chromium。
+容器版支持影视发现、资源搜索、Telegram 频道、115 入库、命名及 STRM/Emby 流程。镜像无需桌面环境。
 
 默认不映射 GPU、DLNA/Wake-on-LAN 端口，不使用 host 网络、privileged 或 Docker socket。Emby 硬件转码与外部播放器直链需要另外配置，本教程不把它们算作默认可用能力。
 
 ## 2. 获取源码并检查配置
 
-已有源码的用户先进入项目根目录；新用户可以克隆仓库：
+已解压 ZIP 的用户可以跳过克隆步骤。也可以在[公开仓库](https://github.com/VioL1n/medialink-public)点击 **Code → Download ZIP**，或用 Git 获取源码。
 
 ```sh
-git clone https://github.com/VioL1n/medialink-public.git medialink
-cd medialink
-test -f .env || cp .env.example .env
-docker compose config --quiet
+git clone https://github.com/VioL1n/medialink-public.git
+cd medialink-public
 ```
 
-最后一条命令没有输出且退出成功，表示配置能解析。`.env` 是 **Docker Compose** 读取的端口、时区和镜像参数文件，MediaLink 原生 Python 启动仍不会自动读取它。不要在此文件填写 Cookie、API Key 或密码。
+默认参数无需创建 `.env`。需要自定义时，复制 `.env.example` 为 `.env` 后编辑。运行 `docker compose config --quiet` 检查配置。此文件由 Docker Compose 读取，Mac 原生安装不读取它。不要在此文件填写 Cookie、API Key 或密码。
+
+### 已有 OpenList 和 Emby
+
+只启动 [MediaLink 独立版](../docker-compose.existing.yml)，不启动另外两个服务。默认使用单独的项目 `medialink-existing` 和数据卷。先复制 `.env.existing.example` 为 `.env.existing`，替换全部四个示例值。
+
+| 参数 | 填写说明 |
+| --- | --- |
+| `OPENLIST_URL`、`EMBY_URL` | 容器能访问的已有服务地址，包含协议和端口。Docker Desktop 可按实际网络使用 `host.docker.internal`，Linux 可使用宿主机的可信局域网地址。容器内的 `127.0.0.1` 指向自身 |
+| `OPENLIST_DATA_DIR` | Docker 宿主机上含有 `data.db` 的现有目录绝对路径，整目录只读挂到 `/openlist-data`，包含运行中的 WAL/SHM |
+| `STRM_DIR` | OpenList 本地 STRM 输出根目录的宿主机绝对路径，读写挂到 `/strm`。默认布局为该目录下有 `infuse` 文件夹 |
+
+要求同机 SQLite，只有远程 Token 或使用 MySQL 的 OpenList 无法使用这套整合。确认容器用户 `1001:1001` 对上述目录分别有读取和读写权限。两个挂载源必须已存在，模板禁止自动创建。若你的服务使用 Docker 命名卷，需调整为实际的外部卷映射，不能把卷名当成本机路径。
+
+```sh
+sh start.sh --existing
+```
+
+Windows 运行 `.\start.cmd --existing`。独立版检查挂载及本机 MediaLink，外部服务连接需在网页中另行检查。若已有 8766 服务，请先修改 `.env.existing` 的 `MEDIALINK_PORT`。首次登录后对照第 5、6 节核对挂载、配置 Emby API Key，保留自己已有的服务地址及路径。
+
+独立版的所有管理命令都要指定同一份配置。例如下列命令只查看独立版的状态。
+
+```sh
+docker compose --env-file .env.existing -f docker-compose.existing.yml ps
+```
+
+若使用手动启动和密码初始化，将下面三应用版命令里的 `docker compose` 换成上方带两个参数的前缀。第 8 节四卷备份仅供三应用版使用。
+
+### 三应用版端口
 
 默认仅绑定本机 `127.0.0.1`：
 
@@ -42,14 +82,22 @@ docker compose config --quiet
 
 如果原生服务已占用端口，先在 `.env` 修改对应宿主机端口，例如把 `MEDIALINK_PORT` 改成 `18766`。容器间地址保持不变。**浏览器不能使用 `openlist`、`emby` 这类 Compose 服务名；容器中的 `127.0.0.1` 也不代表另一个容器。**
 
+在 NAS 上部署时，可以在自己的电脑用 SSH 转发端口，保留默认回环绑定。把 `user@nas` 替换为已有的 SSH 登录目标，保持终端打开，然后在电脑上访问表中地址。若已改端口，请同步调整。
+
+```sh
+ssh -N -L 8766:127.0.0.1:8766 -L 5244:127.0.0.1:5244 -L 8096:127.0.0.1:8096 user@nas
+```
+
 ## 3. 一条命令构建并启动三个应用
+
+已通过一键脚本完成启动和密码设置时跳过第 3、4 节。只使用 Docker Compose 时，在解压目录运行以下命令。
 
 ```sh
 docker compose up -d --build
 docker compose ps
 ```
 
-首次会从官方镜像仓库和锁文件包源下载依赖，构建前端与 Python 镜像。默认 OpenList 基于官方 `openlistteam/openlist:v4.2.6`，仅在镜像层修正新数据目录的权限；Emby 使用官方 `emby/embyserver:latest` 稳定通道。可在 `.env` 把镜像替换为维护者审核过的标签或 digest，`latest` 会随上游变化。
+首次会下载依赖，构建前端与 Python 镜像。默认 OpenList 基于官方 `openlistteam/openlist:v4.2.6`，仅在镜像层修正新数据目录的权限。Emby 固定为官方 4.10.3.0 的多架构镜像摘要。容器自带的 s6 需要运行在 PID 1，保留 `init: false`。已有 `.env` 的 `EMBY_IMAGE` 会覆盖默认值，升级时请核对。
 
 `ps` 应显示三个服务运行，MediaLink 稍后进入 `healthy`。`depends_on` 只保证启动顺序，不代表另两个应用已经配置完成。
 
@@ -78,8 +126,10 @@ docker compose exec medialink python -m medialink.cli init-password
 1. 打开宿主机的 OpenList 页面。保留默认 SQLite 数据库与 `x_` 表前缀；此共享读取方案不支持改成 MySQL/PostgreSQL。首次管理员密码按 [OpenList 官方 Docker 文档](https://doc.oplist.org/guide/installation/docker#first-run) 从本机启动日志取得，登录后修改；不要把启动日志原样贴到公开 Issue。本方案不内置管理员弱密码。
 2. 按 [115 Open 驱动说明](https://doc.oplist.org/guide/drivers/115_open) 用你自己的账号完成授权。存储挂载为 `/115`，根文件夹 ID 使用网盘根目录 `0`。不要只挂载网盘某个子目录。
 3. 在自己的网盘根目录创建 `infuse` 和 `MediaLinkStaging`，对应 OpenList 的 `/115/infuse` 与 `/115/MediaLinkStaging`。
-4. 在 OpenList 添加 **Strm** 驱动，挂载点示例 `/115Strm`，来源路径 `/115/infuse`；开启本地保存，**OpenList 里的本地保存根目录填写 `/opt/openlist/strm`**，保留来源目录结构。其他选项参照 [Strm 官方说明](https://doc.oplist.org/guide/drivers/strm)。
+4. 在 OpenList 添加 **Strm** 驱动，挂载点示例 `/115Strm`，来源路径 `/115/infuse`。开启本地保存，**三应用版在 OpenList 里填写 `/opt/openlist/strm`**，保留来源目录结构。独立版沿用自己的输出位置。推荐选择「更新」模式 `update`，避免「同步」模式删除只在本地存在的 NFO 和图片。参见 [Strm 官方说明](https://doc.oplist.org/guide/drivers/strm)。
 5. 若 STRM 由 Emby 服务器读取并代理播放，Strm 的站点 URL 可先使用 `http://openlist:5244`，它在本 Compose 网络内可达。不要填 `http://127.0.0.1:5244`，因为 Emby 容器中的这个地址指向 Emby 自己。
+6. **勾选 Strm 的链接签名（WithSign）**。全新 OpenList 4.2.6 启用全局签名时，无签名的链接可能返回 401。若修改已有配置，选择更新模式并重新扫描。签名地址应妥善保管，有有效期的签名需在过期前重新生成。
+7. **在原有过滤文件类型列表末尾追加 `,mov,m2ts,mpg,m4v`**。这四种格式在 [4.2.6 默认列表](https://github.com/OpenListTeam/OpenList/blob/v4.2.6/drivers/strm/meta.go#L18) 中缺失。核对最小文件大小过滤，避免部分视频始终无法生成 STRM。
 
 只有播放器能实际访问 STRM 内的 URL 才能播放。如果你的播放方式让电视/手机直接打开该 URL，它无法解析 `openlist` 服务名；需自行配置受保护的局域网/反向代理入口、更新 OpenList 站点 URL 并重新生成 STRM。默认只绑定宿主机回环地址，不能把此模式误认为已支持局域网直链播放。
 
@@ -89,7 +139,7 @@ docker compose exec medialink python -m medialink.cli init-password
 
 打开宿主机的 Emby 页面，按照 [Emby 初始化说明](https://emby.media/support/articles/Installation.html) 完成你自己的设置与协议操作。添加媒体库时选择 **Emby 容器里的 `/mnt/strm/infuse`**，可在其下按电影、剧集划分。刚安装且没有资源时，该子目录可能要等 OpenList 首次生成 STRM 才出现。
 
-Emby 对 STRM 卷是只读的，元数据与缓存保存在 `/config`；不要要求它把 NFO、下载字幕等写入这个只读媒体目录。创建供 MediaLink 使用的独立 Emby API Key。
+MediaLink 需要在 STRM 卷中写入 NFO 和图片，旧容器升级时需更新 Compose 并重建 MediaLink 容器。Emby 对 STRM 卷是只读的，元数据与缓存保存在 `/config`；不要要求它把 NFO、下载字幕等写入这个只读媒体目录。创建供 MediaLink 使用的独立 Emby API Key。
 
 ### 6.2 MediaLink
 
@@ -114,7 +164,7 @@ Emby 对 STRM 卷是只读的，元数据与缓存保存在 `/config`；不要�
 
 分别保存各组设置后再检测连接。环境变量仅提供未保存字段的默认值，不会覆盖已有数据库设置；修改 `.env` 或 Compose 后，已经在页面保存的设置仍以数据库为准。
 
-115 磁力下载使用 OpenList 已有授权，115 分享转存仍需在 MediaLink 的 115 区域由你扫码登录同一个账号。TMDB、Telegram、大模型等配置方式与 [原生教程](DEPLOYMENT.md#7-按需开启其他功能) 相同。代理地址中的 `127.0.0.1` 也是容器自己；使用代理时填写容器能够访问的真实地址，不把宿主机本地代理端口直接照抄进去。
+115 磁力下载使用 OpenList 已有授权，115 分享转存仍需在 MediaLink 的 115 区域由你扫码登录同一个账号。TMDB、Telegram、大模型按需在设置中配置。未配置 TMDB 时，手工入库请取消「自动规范命名」。代理应填写容器能访问的地址，`127.0.0.1` 指向容器自己。
 
 首次用一份自己有权使用的小媒体完成验证：任务状态、115 中的目标文件、实际 `.strm` 文件、Emby 刷新、最终播放分别核对。Emby 服务信息检测通过不代表 API Key 有效；“已通知 Emby”也不代表已经刮削或播放成功。
 
@@ -126,7 +176,7 @@ Compose 使用命名卷，默认卷名以项目名 `medialink_` 开头，位于 
 | --- | --- | --- | --- |
 | `medialink-data` | `/data`，读写 | 无 | 无 |
 | `openlist-data` | `/openlist-data`，**只读** | `/opt/openlist/data`，读写 | 无 |
-| `strm-data` | `/strm`，**只读核对** | `/opt/openlist/strm`，生成文件 | `/mnt/strm`，**只读** |
+| `strm-data` | `/strm`，读写本地元数据 | `/opt/openlist/strm`，生成文件 | `/mnt/strm`，**只读** |
 | `emby-data` | 无 | 无 | `/config`，读写 |
 
 MediaLink 和 OpenList 使用 UID/GID `1001:1001`，Emby 按官方镜像的 `UID/GID/GIDLIST` 参数以相同业务身份运行。OpenList 的新版镜像使用 Compose `user`，不是已经弃用的 `PUID/PGID`；见 [官方权限说明](https://doc.oplist.org/guide/installation/docker)。本项目的 OpenList 构建阶段只修正镜像内空目录，使新卷拥有正确权限，不会递归修改已有数据。
@@ -154,7 +204,7 @@ MediaLink 和 OpenList 使用 UID/GID `1001:1001`，Emby 按官方镜像的 `UID
 
 **不要在有数据的安装上使用 `down -v`、`volume prune` 或删除持久化卷。** 容器部署不会自动运行 Mac 的 `scripts/backup.sh`，需要另行备份。
 
-完整冷备份：先停止新增任务并等待当前写入到达安全状态，在项目根目录创建仓库忽略的备份目录，再停止三个应用：
+三应用版冷备份前先停止新增任务，等待当前写入完成。在安装目录执行 `docker compose volumes -q` 并核对卷名。以下示例仅适用于默认项目名 `medialink`。若使用自定义项目名，请先替换四个卷名的 `medialink_` 前缀和镜像名 `medialink:local` 中的项目名，避免备份到错误的卷。
 
 ```sh
 mkdir -p backups
@@ -169,11 +219,13 @@ docker run --rm --network none --user 0:0 \
 docker compose start
 ```
 
-这会产生含账号与主密钥的私人备份，保存在本机 `backups/`，不要上传 GitHub。示例卷名对应默认项目名；如果改过 `name` 或使用 `-p`，先核对真实卷名再备份。云盘中的媒体不在此备份内。
+这会产生含账号与主密钥的私人备份，保存在本机 `backups/`，不要上传 GitHub。请检查归档是否完整，另行保留部署参数文件。云盘中的媒体不在此备份内。
 
 恢复时先保留现有卷，优先恢复到另一组空卷，再核对目录拥有者为 `1001:1001`、凭据目录/文件权限及应用状态。不要把归档直接覆盖到运行中的数据库；恢复数据库不会回滚云盘的移动或下载操作。
 
-更新前完成备份并检查 `git status --short`，保留本地修改。状态干净后逐条执行，任一步失败先停下来处理：
+**ZIP 更新**先备份，在新目录解压新版，把原有 `.env` 或 `.env.existing` 复制到新目录，确认项目名、端口和外部路径一致，用原来的启动方式运行新版。不要覆盖安装目录中的私人备份。保留旧包和备份，确认可登录且任务、目录正常后再处理旧目录。
+
+**Git 三应用版更新**前完成备份并检查 `git status --short`，保留本地修改。状态干净后逐条执行，任一步失败先停下来处理。
 
 ```sh
 git pull --ff-only
@@ -190,18 +242,19 @@ docker compose ps
 | 现象 | 处理 |
 | --- | --- |
 | Docker API permission denied / cannot connect | 先确认引擎运行及当前用户有访问权限，按 Docker 官方安装方式处理；不要挂载 socket 到应用中 |
+| 下载镜像或安装依赖失败 | 查看报错中下载失败的站点，按[安装条件](#1-安装条件与支持范围)检查 Docker 的网络连接和代理。恢复连接后在原目录重新运行启动脚本，无需删除数据卷 |
 | 宿主机端口占用 | 在 `.env` 改宿主机端口，重建容器；容器间地址仍用服务名和内部端口 |
 | 网页提示先初始化密码 | 执行第 4 节交互命令后刷新，不开放远程 `/auth/setup` |
 | OpenList 数据库不可读 | 检查服务已初始化、整个卷共享、UID/GID、实际文件名与 sidecar 权限；不要改成 `immutable=1` 规避问题 |
 | 容器互联失败 | MediaLink 里使用 `http://openlist:5244` / `http://emby:8096`，不是宿主机回环地址 |
-| 等待 STRM 不结束 | 检查 Strm 来源、本地保存开关与真实相对路径；同一文件在 MediaLink 下应为 `/strm/infuse/.../*.strm` |
-| Emby 看到影片但播放失败 | 检查 STRM URL 是 Emby 或实际播放器可访问的地址；区分容器 DNS、宿主机回环和局域网地址 |
+| 等待 STRM 不结束 | 检查 Strm 过滤列表、最小文件大小、本地保存及路径。对应文件应位于 `/strm/infuse/.../*.strm` |
+| Emby 看到影片但播放失败 | 检查 STRM URL 是否能从实际播放器访问。401 时检查签名及有效期，更新并重新扫描。不要公开带签名的地址 |
 | 切换凭据存储后旧任务无法解密 | 容器不自动读取 Mac 钥匙串；保留原安装，不把旧数据库孤立复制过去，使用完整迁移方案 |
 
 局域网访问是可选后续步骤：只把需要的 `*_BIND_IP` 改为宿主机可信局域网 IP，重建对应容器，再确认访问控制；不要把默认值直接改成公网监听。本教程未包含公网/HTTPS、硬件转码或电视直链的完整部署验收。
 
-## 10. 本次验证与仍需人工验收
+## 10. 验证范围
 
-初始容器适配阶段已实际构建 Linux ARM64 的 MediaLink 和 OpenList 派生镜像，前后端依赖按锁文件安装成功。隔离容器无网络、仅使用临时假数据，验证了非 root 权限、新命名卷拥有者、前端静态页面、文件凭据、CLI 初始化、登录保护，以及跨容器只读 SQLite WAL/SHM 读取。测试容器和临时测试卷已清理。
+在 Linux ARM64 引擎中从解压目录启动三应用版，验证了 OpenList 与 Emby 公开接口、未登录设置接口返回 401、交互初始化、登录及重建容器后保留密码。独立版通过临时 SQLite 与 STRM 目录验证，未连接个人媒体库。
 
-后续源码精简已通过完整后端/浏览器回归、前端构建、Compose 与锁文件检查；该轮没有重新构建镜像。真实 OpenList/Emby 服务、115 授权、媒体移动、Strm 实际生成及播放没有在现有业务数据上运行验收；AMD64、硬件转码和公网入口也未验证。不要将镜像构建或健康 API 成功写成全业务已跑通。
+实际部署还需用自己的测试媒体确认 115 授权和入库、Strm 文件生成、Emby 刷新和播放。AMD64 实机、Windows 双击入口、硬件转码和公网入口尚未在这次测试中验证。

@@ -46,7 +46,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
     MEDIALINK_VAULT_BACKEND=file \
     MEDIALINK_VAULT_DIR=/data/vault \
     MEDIALINK_SETUP_MODE=cli \
-    MEDIALINK_ENABLED_SEARCH_SOURCES=knaben,limetorrents,nyaa,telegram
+    MEDIALINK_ENABLED_SEARCH_SOURCES=torbt,knaben,limetorrents,nyaa,telegram
 WORKDIR /app
 COPY --from=dependencies /app/.venv /app/.venv
 COPY backend ./backend

@@ -4,7 +4,8 @@ import time
 import unicodedata
 from contextlib import aclosing
 
-from .core import Problem
+from .core import Problem, blocking
+from .home_resources import home_resources
 from .sources import merge_results
 from .tmdb import media_queries, normalize_title, query_title
 
@@ -114,19 +115,19 @@ class SearchEngine:
     source_budget = 60
     metadata_budget = 8
 
-    def __init__(self, sources, tmdb):
-        self.sources, self.tmdb = sources, tmdb
+    def __init__(self, sources, tmdb, store=None):
+        self.sources, self.tmdb, self.store = sources, tmdb, store
 
     async def resolve(self, request):
         query = request.query.strip()
         fallback = {"status": "disabled", "queries": [query], "media": None, "candidates": [], "season_number": None}
         if not request.use_tmdb and not request.media:
             return fallback
-        state = await self.tmdb.state()
-        if not state["tmdb_configured"]:
-            return {**fallback, "status": "unconfigured", "message": "TMDB 尚未配置，按原关键词搜索"}
         try:
             async with asyncio.timeout(self.metadata_budget):
+                state = await self.tmdb.state()
+                if not state["tmdb_configured"]:
+                    return {**fallback, "status": "unconfigured", "message": "TMDB 尚未配置，按原关键词搜索"}
                 season = request.media.season_number if request.media else None
                 if request.media:
                     media = await self.tmdb.detail(request.media.type, request.media.id)
@@ -194,6 +195,21 @@ class SearchEngine:
             job["results"] = ranked()
 
         announcement = asyncio.create_task(metadata())
+
+        async def run_home(media):
+            try:
+                resources = await blocking(home_resources, self.store, media, request.sources)
+            except Exception:
+                job["events"].append({"provider": "home", "results": [], "status": "error",
+                                      "error": "暂时无法读取首页已收录的资源"})
+                return
+            collected["home"] = resources
+            job["results"] = ranked()
+            details = job.get("metadata", {})
+            job["events"].append({
+                "provider": "home", "status": "done",
+                "results": rank_results(resources, details.get("media"), details.get("season_number")),
+            })
 
         async def run_source(name):
             collected[name] = []
@@ -265,7 +281,10 @@ class SearchEngine:
             job["events"].append(event)
 
         try:
-            await asyncio.gather(*(run_source(name) for name in dict.fromkeys(request.sources)), announcement)
+            lookups = [run_source(name) for name in dict.fromkeys(request.sources)]
+            if self.store is not None and request.include_home:
+                lookups.append(run_home(request.media or request.indexed_media))
+            await asyncio.gather(*lookups, announcement)
             job["results"] = ranked()
             job["done"] = True
         finally:

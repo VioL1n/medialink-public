@@ -17,15 +17,20 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import host_allowed, migrate_public_access, normalize_public_hosts
+from .agent import Agent
 from .anime import AnimeSchedule, BgmTv, Mikan, Subscriptions, normalize_rules
 from .clients import P115, OpenList, RemoteFailure
 from .core import DEFAULTS, SEARCH_SOURCE_IDS, Problem, Store, Vault, blocking, resource_key, target_path
+from .douban import Douban
+from .episode_matching import can_retry_matching
 from .home import HomeFeed
+from .llm import key_for_origin, service_origin
 from .llm import validate_settings as validate_llm_settings
 from .local_home import LocalHome
 from .magnets import MagnetPreviews, selection_signature
 from .naming import (
     RESOLUTIONS,
+    NamingFileCorrection,
     apply_file_corrections,
     build_plan,
     library_folder,
@@ -35,8 +40,11 @@ from .naming import (
 )
 from .naming_previews import NamingPreviews
 from .search_jobs import SearchEngine
+from .sidecars import maintain_local
 from .sources import Nyaa, Telegram
 from .tmdb import TMDB
+from .torbt import TorBT, torbt_origin
+from .torrent_files import MAX_TORRENT_BYTES, parse_torrent
 from .web_sources import Eztv, Knaben, LimeTorrents, TelegramWeb, Yts
 from .worker import Worker
 
@@ -62,18 +70,11 @@ class MediaSelection(BaseModel):
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=200)
-    sources: list[str] | None = Field(default_factory=lambda: list(SEARCH_SOURCE_IDS), max_length=5)
+    sources: list[str] | None = Field(default_factory=lambda: list(SEARCH_SOURCE_IDS), max_length=len(SEARCH_SOURCE_IDS))
     use_tmdb: bool | None = True
     media: MediaSelection | None = None
-
-
-class NamingFileCorrection(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    id: str = Field(min_length=24, max_length=24)
-    resolution: str | None = Field(default=None, max_length=16)
-    season_number: int | None = Field(default=None, ge=0, le=1000)
-    episode_number: int | None = Field(default=None, ge=1, le=9999)
-    included: bool | None = None
+    indexed_media: MediaSelection | None = None
+    include_home: bool = False
 
 
 class NamingCorrection(BaseModel):
@@ -165,6 +166,8 @@ def public_task(task, naming_files=True):
             payload.get("resume_state") == "placing"
             and all(item["status"] == "pending" for item in payload.get("placement", []))),
         "notified_at": payload.get("notified_at"), "subscription": payload.get("subscription"),
+        "metadata": payload.get("metadata"),
+        "can_retry_matching": can_retry_matching(task),
         "naming": public_naming(task, include_files=naming_files),
         "selection": {"selected_count": len(payload["magnet_selection"]["files"]),
                       "retained_count": payload.get("retained_count", payload["magnet_selection"]["total_count"] - len(payload["magnet_selection"]["files"])),
@@ -180,20 +183,25 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
     p115.settings_store = store
     telegram = Telegram(store, vault)
     nyaa = Nyaa(store.settings)
+    torbt = TorBT(store.settings)
     knaben, limetorrents = Knaben(store.settings), LimeTorrents(store.settings)
     telegram_web = TelegramWeb(store)
-    sources = {"knaben": knaben, "limetorrents": limetorrents, "nyaa": nyaa, "telegram": telegram}
-    source_names = {"knaben": "Knaben", "limetorrents": "LimeTorrents", "nyaa": "Nyaa",
+    sources = {"torbt": torbt, "knaben": knaben, "limetorrents": limetorrents, "nyaa": nyaa,
+               "telegram": telegram}
+    source_names = {"torbt": "TorBT", "knaben": "Knaben", "limetorrents": "LimeTorrents", "nyaa": "Nyaa",
                     "telegram": "Telegram 频道"}
     tmdb = TMDB(store, vault)
     mikan = Mikan(store.settings, store.path.parent)
     anime_schedule = AnimeSchedule(store, tmdb, mikan, BgmTv(store.settings, store))
-    home = HomeFeed(store, LocalHome(store, tmdb, Yts(store.settings), Eztv(store.settings), anime_schedule))
+    douban = Douban(store.settings)
+    local = LocalHome(store, tmdb, Yts(store.settings), Eztv(store.settings), anime_schedule)
+    home = HomeFeed(store, local, douban)
     # Subscriptions submit through the same path as the ingest dialog (defined below).
     subscriptions = Subscriptions(store, mikan, tmdb, lambda payload, extra: submit_task(TaskRequest(**payload), extra))
-    search_engine = SearchEngine(sources, tmdb)
-    worker = Worker(store, vault, openlist, p115)
+    search_engine = SearchEngine(sources, tmdb, store)
+    worker = Worker(store, vault, openlist, p115, tmdb=tmdb)
     magnets = MagnetPreviews(store)
+    torrent_uploads = asyncio.Semaphore(2)
     naming_previews = NamingPreviews(store, vault, magnets, p115, tmdb, worker.llm)
     searches, attempts, search_tasks = {}, {}, set()
     auth_lock = asyncio.Lock()
@@ -203,10 +211,12 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         jobs = [asyncio.create_task(worker.run()), asyncio.create_task(telegram.run()),
                 asyncio.create_task(telegram_web.run())] if start_workers else []
         if start_workers:
+            jobs.append(asyncio.create_task(maintain_local(store)))
             jobs.append(asyncio.create_task(magnets.warmup()))
             jobs.append(asyncio.create_task(home.run()))
             jobs.append(asyncio.create_task(subscriptions.run()))
         yield
+        await agent.close()
         worker.stopped, telegram.stopped, telegram_web.stopped, home.stopped = True, True, True, True
         subscriptions.stopped = True
         jobs.extend(list(search_tasks))
@@ -227,6 +237,7 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
     app.state.store, app.state.worker = store, worker
     app.state.openlist, app.state.p115, app.state.telegram, app.state.nyaa = openlist, p115, telegram, nyaa
     app.state.knaben, app.state.limetorrents, app.state.telegram_web = knaben, limetorrents, telegram_web
+    app.state.torbt = torbt
     app.state.tmdb, app.state.search_engine = tmdb, search_engine
     app.state.magnets = magnets
     app.state.home = home
@@ -287,6 +298,8 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
     async def verify_password(password, code):
         saved = await blocking(vault.get, "password")
         if not saved:
+            if os.environ.get("MEDIALINK_SETUP_MODE") == "cli":
+                raise Problem("当前部署请从服务终端初始化访问密码", 409)
             raise Problem("请先在 Mac 本机设置密码", 409)
         record = json.loads(saved)
         hashed = await blocking(password_hash, password, record["salt"])
@@ -333,6 +346,7 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
                 raise Problem("新密码不能与当前密码相同", 422)
             await save_password(data.new_password)
             store.revoke_sessions()
+            agent.reset()
             attempts.pop(request.client.host, None)
             response.delete_cookie("medialink_session")
         return {"ok": True}
@@ -342,12 +356,15 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         token = request.cookies.get("medialink_session", "")
         with store.connect() as db:
             db.execute("DELETE FROM sessions WHERE digest=?", (hashlib.sha256(token.encode()).hexdigest(),))
+        agent.reset(token)
         response.delete_cookie("medialink_session")
         return {"ok": True}
 
     @app.get("/api/v1/settings")
     async def get_settings():
-        settings = store.settings()
+        # Private bookkeeping and options from older versions stay in the database.
+        saved = store.settings()
+        settings = {key: saved[key] for key in DEFAULTS}
         return {**settings, "telegram_hash_saved": bool(await blocking(vault.get, "telegram-api-hash")),
                 "telegram_connected": bool(await blocking(vault.get, "telegram-session")),
                 "p115_connected": bool(await blocking(vault.get, "115-cookies")),
@@ -355,6 +372,12 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
 
     @app.patch("/api/v1/settings")
     async def configure(data: dict):
+        if any(key.startswith("llm_") for key in data):
+            async with worker.llm.config_lock:
+                return await save_settings(data, update_llm=True)
+        return await save_settings(data)
+
+    async def save_settings(data, *, update_llm=False):
         allowed = set(DEFAULTS) | {"telegram_api_hash", "openlist_token", "emby_token", "tmdb_credential", "llm_api_key"}
         if not set(data) <= allowed:
             raise Problem("包含不支持的设置", 422)
@@ -362,20 +385,28 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         settings = {**previous, **{k: v for k, v in data.items() if k in DEFAULTS}}
         if any(not isinstance(settings[k], str) for k in DEFAULTS
                if k not in {"poll_seconds", "public_access_enabled", "enabled_search_sources", "default_use_tmdb",
-                            "llm_enabled", "llm_use_proxy", "magnet_use_proxy"}):
+                            "llm_enabled", "llm_agent_enabled", "llm_use_proxy", "magnet_use_proxy", "local_metadata"}):
             raise Problem("设置字段必须是文本", 422)
-        llm_key = await blocking(vault.get, "llm-api-key")
-        if "llm_api_key" in data:
-            supplied_key = data["llm_api_key"]
+        key_change = None
+        if update_llm:
+            supplied_key = data.get("llm_api_key", "")
+            previous_key = await blocking(vault.get, "llm-api-key")
             if supplied_key is None:
                 llm_key = None
                 if "llm_enabled" not in data:
                     settings["llm_enabled"] = False
-            elif not isinstance(supplied_key, str):
+                if "llm_agent_enabled" not in data:
+                    settings["llm_agent_enabled"] = False
+            elif isinstance(supplied_key, str):
+                llm_key = supplied_key.strip() or key_for_origin(previous_key, previous["llm_base_url"])
+            else:
                 raise Problem("大模型 API Key 格式无效", 422)
-            elif supplied_key.strip():
-                llm_key = supplied_key.strip()
-        validate_llm_settings(settings, llm_key)
+            validate_llm_settings(settings, llm_key)
+            if supplied_key is None or supplied_key.strip():
+                key_change = (previous_key, llm_key)
+            elif ("llm_base_url" in data and llm_key
+                    and service_origin(previous["llm_base_url"]) != service_origin(settings["llm_base_url"])):
+                raise Problem("大模型服务地址已变更，请重新填写对应的 API Key", 422)
         enabled = settings["enabled_search_sources"]
         if not isinstance(enabled, list) or any(not isinstance(key, str) or key not in sources for key in enabled):
             raise Problem("请选择有效的搜索来源", 422)
@@ -383,6 +414,8 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
             raise Problem("TMDB 辅助开关必须为布尔值", 422)
         if not isinstance(settings["magnet_use_proxy"], bool):
             raise Problem("磁力代理开关必须为布尔值", 422)
+        if not isinstance(settings["local_metadata"], bool):
+            raise Problem("本地刮削开关必须为布尔值", 422)
         if not isinstance(settings['public_access_enabled'], bool):
             raise Problem('公网访问开关必须为布尔值', 422)
         settings['public_access_hosts'] = normalize_public_hosts(settings['public_access_hosts'])
@@ -393,11 +426,12 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
             parsed = urlparse(str(settings[key]))
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
                 raise Problem("服务地址必须是有效的 HTTP／HTTPS 地址", 422)
+        settings["torbt_url"] = torbt_origin(settings["torbt_url"])
         if settings["proxy"]:
             proxy = urlparse(str(settings["proxy"]))
             if proxy.scheme not in {"http", "https", "socks5", "socks5h"} or not proxy.hostname or not proxy.port:
                 raise Problem("代理地址格式无效", 422)
-        for key in ("mount_root", "media_root", "strm_root", "staging_root"):
+        for key in ("mount_root", "media_root", "strm_root", "staging_root", "strm_local"):
             target_path(settings[key], "/")
         target_path(settings["media_root"], settings["mount_root"])
         target_path(settings["staging_root"], settings["mount_root"])
@@ -411,11 +445,12 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         if settings["telegram_api_id"] and not str(settings["telegram_api_id"]).isdigit():
             raise Problem("Telegram API ID 必须为数字", 422)
         values = {k: v for k, v in data.items() if k in DEFAULTS}
-        for key in ("llm_base_url", "llm_model"):
+        for key in ("llm_base_url", "llm_model", "llm_agent_model", "torbt_url"):
             if key in data:
                 values[key] = settings[key]
         if data.get("llm_api_key", "") is None:
             values["llm_enabled"] = settings["llm_enabled"]
+            values["llm_agent_enabled"] = settings["llm_agent_enabled"]
         if "enabled_search_sources" in data:
             values["enabled_search_sources"] = list(dict.fromkeys(enabled))
         if "anime_target" in data:
@@ -426,22 +461,25 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         if settings["proxy"] and (urlparse(settings["proxy"]).username or urlparse(settings["proxy"]).password):
             raise Problem("第一版代理请使用不含账号密码的本机代理地址", 422)
         unfinished = [t for t in store.tasks() if t["state"] not in {"completed", "canceled"}]
-        if unfinished and any(k in data and data[k] != store.settings()[k] for k in ("media_root", "strm_root", "mount_root", "staging_root")):
+        if unfinished and any(k in data and data[k] != previous[k]
+                              for k in ("media_root", "strm_root", "mount_root", "staging_root")):
             raise Problem("存在活动任务，暂不能修改目录映射", 409)
         for field, key in (("telegram_api_hash", "telegram-api-hash"), ("openlist_token", "openlist-token"), ("emby_token", "emby-token")):
             if data.get(field):
                 await blocking(vault.set, key, str(data[field]))
         if "tmdb_credential" in data:
             await tmdb.configure(data["tmdb_credential"])
-        if "llm_api_key" in data:
-            if data["llm_api_key"] is None:
-                await blocking(vault.delete, "llm-api-key")
-            elif data["llm_api_key"].strip():
-                await blocking(vault.set, "llm-api-key", llm_key)
-        store.configure(values)
-        if any(k in data and data[k] != previous[k] for k in ("yts_url", "eztv_url", "mikan_url", "proxy")):
-            # Connection changes invalidate the previous failure; refresh on the next pass.
-            home.error, home.retry_at = None, 0
+        if key_change:
+            await blocking(worker.llm.save_settings, values, *key_change, settings["llm_base_url"])
+        else:
+            store.configure(values)
+        if key_change or any(k in values and previous[k] != values[k] for k in (
+            "llm_agent_enabled", "llm_base_url", "llm_agent_model", "llm_model", "media_root", "openlist_url"
+        )):
+            agent.reset()
+        refresh_keys = ("yts_url", "eztv_url", "mikan_url", "proxy")
+        if "tmdb_credential" in data or any(k in data and data[k] != previous[k] for k in refresh_keys):
+            home.invalidate()
         if any(k in data for k in ("telegram_api_id", "telegram_api_hash", "proxy")):
             await telegram.reset()
         if any(k in data and data[k] != previous[k] for k in ("mikan_url", "proxy")):
@@ -501,9 +539,10 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         year_to: int | None = Query(None, ge=1000, le=9999),
         country: str = Query("", max_length=2), original_language: str = Query("", max_length=2),
         page: int = Query(1, ge=1, le=500),
+        sort: str = "popular", min_rating: float = Query(0, ge=0, le=10), status: str = "all",
     ):
         return await tmdb.discover(media_type, include_genres, exclude_genres, year_from, year_to,
-                                   country, original_language, page)
+                                   country, original_language, page, sort, min_rating, status)
 
     @app.get("/api/v1/tmdb/search")
     async def tmdb_search(query: str = Query(min_length=1, max_length=200), page: int = Query(1, ge=1, le=500)):
@@ -522,6 +561,10 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
     async def available_sources():
         return [{"id": key, "name": source_names[key], "kind": "index" if key == "telegram" else "website"}
                 for key in sources]
+
+    @app.get("/api/v1/douban/posters/{host}/{name}")
+    async def douban_poster(host: str, name: str):
+        return Response(await douban.poster(host, name), media_type="image/jpeg")
 
     @app.get("/api/v1/home")
     async def home_feed():
@@ -624,19 +667,22 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         store.subscription(subscription_id)
         return public_subscription(await subscriptions.check(subscription_id))
 
-    async def execute_search(search_id, data):
-        await search_engine.execute(data, searches[search_id])
-
-    @app.post("/api/v1/search")
-    async def search(data: SearchRequest):
+    def start_search(data: SearchRequest):
         settings = store.settings()
+        use_tmdb = data.use_tmdb if "use_tmdb" in data.model_fields_set else None
+        if data.indexed_media:
+            if not data.include_home or data.media or data.indexed_media.season_number is not None:
+                raise Problem("首页索引只能用于按片名搜索整部作品", 422)
+            # The index supplies local releases only. Never infer a naming choice from its ID.
+            use_tmdb = False
         data = data.model_copy(update={
             "sources": settings["enabled_search_sources"]
             if "sources" not in data.model_fields_set or data.sources is None else list(dict.fromkeys(data.sources)),
-            "use_tmdb": settings["default_use_tmdb"]
-            if "use_tmdb" not in data.model_fields_set or data.use_tmdb is None else data.use_tmdb,
+            "use_tmdb": settings["default_use_tmdb"] if use_tmdb is None else use_tmdb,
         })
-        if not data.query.strip() or not data.sources or not set(data.sources) <= set(sources):
+        if data.include_home and not (data.media or data.indexed_media):
+            raise Problem("首页已收录资源仅适用于影片详情", 422)
+        if not data.query.strip() or not (data.sources or data.include_home) or not set(data.sources) <= set(sources):
             raise Problem("请输入关键词并选择有效来源", 422)
         if not set(data.sources) <= set(settings["enabled_search_sources"]):
             raise Problem("所选搜索来源已停用，请刷新页面或在设置中启用", 422)
@@ -648,10 +694,15 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         if len(searches) >= 100:
             raise Problem("搜索过于频繁，请稍后重试", 429)
         search_id = str(uuid.uuid4())
-        searches[search_id] = {"created": time.time(), "events": [], "results": [], "done": False}
-        task = asyncio.create_task(execute_search(search_id, data))
+        job = searches[search_id] = {"created": time.time(), "events": [], "results": [], "done": False}
+        task = asyncio.create_task(search_engine.execute(data, job))
         search_tasks.add(task)
         task.add_done_callback(search_tasks.discard)
+        return search_id, job, task
+
+    @app.post("/api/v1/search")
+    async def search(data: SearchRequest):
+        search_id, _, _ = start_search(data)
         return {"id": search_id, "coverage": store.channels()}
 
     @app.get("/api/v1/search/{search_id}/events")
@@ -754,6 +805,18 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
     async def tasks():
         return [public_task(t, naming_files=False) for t in store.tasks()]
 
+    @app.post("/api/v1/tasks/match-episodes")
+    async def retry_matching(task_ids: list[str]):
+        if not 1 <= len(task_ids) <= 50:
+            raise Problem("每次可重新匹配 1 到 50 个分季冲突任务", 422)
+        async with worker.lock:
+            pending = [store.task(key) for key in dict.fromkeys(task_ids)]
+            eligible = [task for task in pending if can_retry_matching(task)]
+            for task in eligible:
+                # Re-enter manifest verification first. No direct rename or download here.
+                worker.update(task, "naming_planning", failures=0, retry_at=0, next_poll=0)
+        return {"queued": len(eligible)}
+
     @app.get("/api/v1/naming/layout")
     async def naming_layout(media_type: str, media_id: int = Query(gt=0)):
         return {"folder": library_folder(media_snapshot(await tmdb.detail(media_type, media_id)))}
@@ -787,7 +850,7 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
     async def submit(data: TaskRequest):
         return await submit_task(data)
 
-    async def submit_task(data: TaskRequest, extra=None):
+    async def submit_task(data: TaskRequest, extra=None, *, check_current=None):
         key = resource_key(data.link)
         target = target_path(data.target, store.settings()["media_root"])
         naming, selection = None, None
@@ -826,6 +889,8 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         secret = await blocking(vault.seal, json.dumps({"link": data.link, "password": data.password}))
         async with worker.lock:
             await openlist.get(target)
+            if check_current:
+                check_current()
             if reference:
                 # Network validation above may outlive a correction, cancellation or expiry.
                 naming, selection = naming_previews.confirm(reference["preview_id"], reference["revision"], data.model_dump())
@@ -839,12 +904,26 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
             store.configure({"last_target": target})
         return public_task(task)
 
+    async def search_agent(payload):
+        _, job, task = start_search(SearchRequest(**payload))
+        await task
+        return job
+
+    agent = Agent(store, worker.llm, tmdb, openlist, naming_previews, search_agent,
+                  lambda payload, guard: submit_task(TaskRequest(**payload), check_current=guard))
+    agent.register(app)
+    app.state.agent = agent
+
     @app.get("/api/v1/tasks/{task_id}")
     async def get_task(task_id: str):
         task = public_task(store.task(task_id))
         with store.connect() as db:
             task["events"] = [dict(r) for r in db.execute("SELECT state,message,created FROM events WHERE task_id=? ORDER BY id", (task_id,))]
         return task
+
+    @app.post("/api/v1/tasks/{task_id}/metadata")
+    async def rescrape(task_id: str):
+        return public_task(await worker.rescrape(task_id))
 
     @app.get("/api/v1/tasks/{task_id}/naming")
     async def get_naming(task_id: str):
@@ -869,6 +948,7 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
                     naming["season_number"] = data.media.season_number
                 naming["overrides"] = {}
                 naming["suggestions"] = {}
+                naming["episode_matches"] = {}
             if "resolution" in data.model_fields_set:
                 naming["resolution"] = checked_resolution(data.resolution)
             apply_file_corrections(naming, data.files)
@@ -937,6 +1017,29 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
     async def preview_share(data: dict):
         return await p115.share_entries(str(data.get("link", "")), str(data.get("password", "")))
 
+    @app.post("/api/v1/magnets/torrent")
+    async def preview_torrent(request: Request):
+        mime = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if mime not in {"application/x-bittorrent", "application/octet-stream"}:
+            raise Problem("请上传 .torrent 种子文件", 415)
+        length = request.headers.get("content-length")
+        if length is not None:
+            try:
+                if int(length) > MAX_TORRENT_BYTES:
+                    raise Problem("种子文件不能超过 8 MiB", 413)
+            except ValueError:
+                raise Problem("无效的文件大小", 400) from None
+        # Bound chunked requests too. Neither the file nor its tracker URLs go to disk.
+        async with torrent_uploads:
+            content = bytearray()
+            async for chunk in request.stream():
+                if len(content) + len(chunk) > MAX_TORRENT_BYTES:
+                    raise Problem("种子文件不能超过 8 MiB", 413)
+                content.extend(chunk)
+            result = await blocking(parse_torrent, bytes(content))
+            await blocking(magnets.remember, result["preview"])
+            return result
+
     @app.post("/api/v1/magnets/preview")
     async def preview_magnet(data: MagnetRequest, request: Request):
         preview = asyncio.create_task(magnets.preview(data.link))
@@ -972,14 +1075,18 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
         mode = data.get("mode", "public_web")
         if not isinstance(mode, str) or mode not in {"public_web", "api"} or not isinstance(data.get("peer"), str):
             raise Problem("请填写频道和有效的同步方式", 422)
-        return await (telegram_web if mode == "public_web" else telegram).add_channel(data["peer"])
+        channel = await (telegram_web if mode == "public_web" else telegram).add_channel(data["peer"])
+        home.invalidate("local")
+        return channel
 
     @app.patch("/api/v1/channels/{channel_id}")
     async def update_channel(channel_id: str, data: dict):
         if set(data) != {"enabled"} or not isinstance(data["enabled"], bool):
             raise Problem("请指定是否启用频道", 422)
-        return store.channel(channel_id, enabled=int(data["enabled"]), status="等待同步" if data["enabled"] else "已暂停",
-                             wait_until=0, refresh_at=0, failures=0)
+        channel = store.channel(channel_id, enabled=int(data["enabled"]), status="等待同步" if data["enabled"] else "已暂停",
+                                wait_until=0, refresh_at=0, failures=0)
+        home.invalidate("local")
+        return channel
 
     @app.delete("/api/v1/channels/{channel_id}")
     async def delete_channel(channel_id: str):
@@ -989,6 +1096,7 @@ def create_app(store=None, vault=None, start_workers=True, frontend_dist=None):
             db.execute("DELETE FROM messages WHERE channel_id=?", (channel_id,))
             db.execute("DELETE FROM deleted_messages WHERE channel_id=?", (channel_id,))
             db.execute("DELETE FROM channels WHERE id=?", (channel_id,))
+        home.invalidate("local")
         return {"ok": True}
 
     @app.post("/api/v1/telegram/code")

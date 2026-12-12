@@ -6,7 +6,10 @@ from pathlib import Path, PurePosixPath
 
 from .clients import RemoteFailure, refresh_emby
 from .core import Problem, blocking
+from .episode_matching import conflicts as episode_conflicts
+from .episode_matching import match_episodes
 from .llm import BATCH_SIZE, NamingLLM
+from .local_metadata import LocalMetadata
 from .naming import VIDEO_EXTENSIONS, bind_confirmed_preview, build_plan, model_candidates
 from .selection import (
     map_selection,
@@ -16,18 +19,23 @@ from .selection import (
     retry_selection_plan,
     select_step,
 )
+from .sidecars import try_restore_local
+from .tmdb import TMDB
 
 
 class Worker:
-    def __init__(self, store, vault, openlist, p115, llm=None):
+    def __init__(self, store, vault, openlist, p115, llm=None, tmdb=None):
         self.store, self.vault, self.openlist, self.p115 = store, vault, openlist, p115
         self.lock = asyncio.Lock()
         self.stopped = False
         self.llm = llm or NamingLLM(store, vault)
+        self.tmdb = tmdb or TMDB(store, vault)
+        self.metadata = LocalMetadata(store, self.tmdb)
+        self.scrape_jobs = {}
         self.naming_jobs = {}
 
     async def close(self):
-        jobs = list(self.naming_jobs.values())
+        jobs = [*self.naming_jobs.values(), *self.scrape_jobs.values()]
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
@@ -54,19 +62,22 @@ class Worker:
     def start_naming_analysis(self, task):
         previous = task["payload"]["naming"]
         # A completed analysis can be explicitly regenerated. Failed batches keep their valid results.
-        naming = build_plan({**previous, "suggestions": {} if previous.get("llm", {}).get("status") == "completed"
-                             else previous.get("suggestions", {})})
-        candidates = model_candidates(naming)
-        if not self.store.settings()["llm_enabled"]:
+        reset = previous.get("llm", {}).get("status") == "completed"
+        naming = build_plan({**previous, "suggestions": {} if reset else previous.get("suggestions", {}),
+                             "episode_matches": {} if reset else previous.get("episode_matches", {})})
+        enabled = self.store.settings()["llm_enabled"]
+        candidates = model_candidates(naming) if enabled else []
+        matching = episode_conflicts(naming)
+        if not enabled and not matching:
             raise Problem("请先在服务连接中启用大模型辅助命名", 409)
-        if not candidates:
+        if not candidates and not matching:
             raise Problem("没有可由大模型补全的缺失信息，请检查 TMDB、冲突或人工修正", 409)
         self.cancel_naming_job(task["id"])
         if naming.get("preview"):
             naming["preview"]["confirmed"] = False
         run_id = uuid.uuid4().hex
         naming.update(review_required=True, revision=naming.get("revision", 0) + 1,
-                      llm={"status": "running", "message": "正在识别缺失的命名信息", "run_id": run_id})
+                      llm={"status": "running", "message": "正在核对 TMDB 分集与命名信息", "run_id": run_id})
         task = self.update(task, "naming_analyzing", naming=naming, retry_at=0, failures=0)
         job = asyncio.create_task(self.analyze_naming(task, candidates, run_id))
         self.naming_jobs[task["id"]] = job
@@ -85,6 +96,17 @@ class Worker:
 
     async def analyze_naming(self, task, candidates, run_id):
         try:
+            original = task["payload"]["naming"]
+            if episode_conflicts(original):
+                matched = await match_episodes(original, self.tmdb,
+                                               self.llm if self.store.settings()["llm_enabled"] else None,
+                                               task["payload"].get("subscription"))
+                async with self.lock:
+                    latest = self.current_naming_run(task["id"], run_id)
+                    if latest is None:
+                        return
+                    matched["revision"] += 1
+                    self.update(latest, naming=matched)
             for offset in range(0, len(candidates), BATCH_SIZE):
                 # No worker lock is held during credentials lookup or network I/O.
                 result = await self.llm.suggest(task["payload"]["naming"], candidates[offset:offset + BATCH_SIZE])
@@ -101,7 +123,8 @@ class Worker:
                 latest = self.current_naming_run(task["id"], run_id)
                 if latest:
                     naming = build_plan(latest["payload"]["naming"])
-                    if latest["payload"].get("pipeline") == 2 and not naming["errors"]:
+                    if (latest["payload"].get("pipeline") == 2 and not naming["errors"]
+                            and not any(item.get("match_review") for item in naming["plan"])):
                         # Library plans already passed curation and TMDB checks; no manual confirmation needed.
                         naming.update(review_required=False, confirmed_revision=naming["revision"],
                                       llm={"status": "completed", "message": "识别完成并通过 TMDB 校验，自动继续入库"})
@@ -122,12 +145,41 @@ class Worker:
                     self.update(latest, "needs_attention", naming=naming, error=message,
                                 resume_state="naming_planning", retry_at=0, failures=0)
 
+    async def scrape_task(self, task):
+        try:
+            report = await self.metadata.scrape(task)
+        except Exception:
+            report = {"status": "fallback", "message": "无法生成本地元数据，交由 Emby 尝试在线匹配"}
+        async with self.lock:
+            latest = self.store.task(task["id"])
+            if latest["state"] == "scraping":
+                self.update(latest, "notifying", metadata=report, resume_state="notifying")
+
+    async def rescrape(self, task_id):
+        async with self.lock:
+            task = self.store.task(task_id)
+            if not self.store.settings()["local_metadata"]:
+                raise Problem("请先在目录与网络中启用本地刮削", 409)
+            if task["state"] != "completed" or task["payload"].get("pipeline") != 2:
+                raise Problem("仅已完成的规范命名任务支持补刮削", 409)
+            if not await blocking(self.strm_ready, task):
+                raise Problem("当前目录未找到对应 STRM，请核对目录映射", 409)
+            return self.update(task, "scraping", metadata=None, resume_state="scraping",
+                               retry_at=0, failures=0, next_poll=0)
+
     async def run(self):
         while not self.stopped:
             async with self.lock:
                 for task in reversed(self.store.tasks(active=True)):
                     if task["payload"].get("retry_at", 0) > time.time():
                         continue
+                    if task["state"] == "scraping":
+                        # Network requests must never hold the worker's placement/rename lock.
+                        key = task["id"]
+                        if key not in self.scrape_jobs or self.scrape_jobs[key].done():
+                            self.scrape_jobs[key] = asyncio.create_task(self.scrape_task(task))
+                        continue
+                    self.scrape_jobs.pop(task["id"], None)
                     if task["state"] in {"downloading", "reconciling", "transferring", "moving", "scan_queued", "scanning"}:
                         if task["payload"].get("next_poll", 0) > time.time():
                             continue
@@ -322,8 +374,8 @@ class Worker:
             await self.verify_naming_manifest(task)
             naming = build_plan(payload["naming"])
             task = self.update(task, naming=naming)
-            if (model_candidates(naming) and settings["llm_enabled"]
-                    and not naming.get("llm")):
+            if ((model_candidates(naming) and settings["llm_enabled"] or episode_conflicts(naming))
+                    and not naming.get("llm") and not naming.get("review_required")):
                 self.start_naming_analysis(task)
                 return
             if naming.get("review_required"):
@@ -389,9 +441,15 @@ class Worker:
                 if time.time()-payload.get("scan_started", time.time()) > 90:
                     self.update(task, "scan_queued", error="对应 STRM 尚未完整生成，重新排队扫描", retry_at=time.time()+60)
                 return
-            self.update(task, "notifying")
+            local = settings["local_metadata"] and payload.get("pipeline") == 2
+            stage = "scraping" if local else "notifying"
+            self.update(task, stage, resume_state=stage)
+            return
+        if state == "scraping":
+            await self.scrape_task(task)
             return
         if state == "notifying":
+            await try_restore_local(self.store)
             await refresh_emby(settings, self.vault)
             self.update(task, "completed", progress=100, notified_at=time.time())
 
@@ -503,7 +561,10 @@ class Worker:
         settings = self.store.settings()
         # OpenList's STRM driver writes paths relative to its mounted source root.
         root = Path(settings["strm_local"])
-        relative = PurePosixPath(task["target"]).relative_to(settings["mount_root"])
+        try:
+            relative = PurePosixPath(task["target"]).relative_to(settings["mount_root"])
+        except ValueError:
+            return False
         target = root.joinpath(*relative.parts)
         for video in task["payload"]["videos"]:
             path = target.joinpath(*PurePosixPath(video).parts)
@@ -519,7 +580,7 @@ class Worker:
                 raise Problem("任务已完成", 409)
             if task["state"] == "canceled":
                 raise Problem("已取消任务不会自动重新提交；请先检查 115 中的任务和暂存内容", 409)
-            if task["state"] in {"naming_review", "naming_analyzing"}:
+            if task["state"] in {"naming_review", "naming_analyzing", "scraping"}:
                 return task
             if task["payload"].get("resume_state") == "downloading" and task["payload"].get("external_id"):
                 native = await self.openlist.native_status(task["resource_key"].split(":", 1)[1], task["payload"]["staging"])
@@ -560,6 +621,8 @@ class Worker:
             if task["state"] == "completed":
                 raise Problem("任务已完成", 409)
             self.cancel_naming_job(task_id)
+            if job := self.scrape_jobs.pop(task_id, None):
+                job.cancel()
             naming = task["payload"].get("naming")
             if naming and naming.get("llm", {}).get("status") == "running":
                 naming["llm"] = {"status": "canceled", "message": "大模型识别已停止"}

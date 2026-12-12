@@ -155,3 +155,35 @@ def test_library_task_detail_lists_and_restores_excluded_files(browser_app):
         assert any(item["source"].endswith(f"{AD}.MP4") for item in store.task(task["id"])["payload"]["naming"]["plan"])
         assert not errors
         browser.close()
+
+
+def test_local_metadata_controls_and_scoped_retry(browser_app):
+    from test_local_metadata import conflict_plan, ready
+
+    base, app, store, tmp_path = browser_app
+    store.configure({"strm_local": str(tmp_path / "strm")})
+    completed, _ = ready(store)
+    pending = store.create_task("pending", "/115/infuse", {"kind": "magnet", "pipeline": 2,
+                                "title": "分季编号冲突", "naming": conflict_plan()})
+    store.update_task(pending["id"], "needs_attention", resume_state="naming_planning")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        sign_in(page, base, setup=True)
+        page.get_by_role("tab", name="目录与网络").click()
+        page.get_by_label("由 MediaLink 刮削本地元数据").uncheck()
+        page.get_by_role("button", name="保存目录与网络").click()
+        expect(page.locator("#settings-panel-network").get_by_role("status")).to_have_text("设置已保存")
+        assert store.settings()["local_metadata"] is False
+        page.get_by_label("由 MediaLink 刮削本地元数据").check()
+        with page.expect_response("**/api/v1/settings"):
+            page.get_by_role("button", name="保存目录与网络").click()
+        page.goto(base + "/#/tasks")
+        page.get_by_role("button", name="重新匹配并继续入库").click()
+        expect(page.get_by_text("已安排 1 个任务核对分集")).to_be_visible()
+        assert store.task(pending["id"])["state"] == "naming_planning"
+        page.locator(".task-card").filter(has_text="已入库，已通知 Emby").get_by_text("查看详情").click()
+        page.get_by_role("button", name="补刮削缺失资料").click()
+        expect(page.locator(".modal .task-status")).to_have_text("刮削本地元数据")
+        assert store.task(completed["id"])["state"] == "scraping"
+        browser.close()

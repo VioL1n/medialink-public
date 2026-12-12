@@ -60,3 +60,14 @@ test('LLM saves reconcile credential flags while preserving other completed save
   const draft={...latest,proxy:'unsubmitted-proxy',llm_model:'new'}
   assert.equal(reconcileDraft(latest,draft,{...latest,llm_model:'normalized'},['llm_model']).proxy,'unsubmitted-proxy')
 })
+
+test('agent configuration follows the shared model or agent override and clearing the key switches both off',()=>{
+  const initial={llm_agent_enabled:false,llm_enabled:true,llm_model:'name',llm_agent_model:'',llm_agent_configured:true,llm_configured:true,llm_key_saved:true}
+  const next={...initial,llm_agent_enabled:true,llm_agent_model:'agent',llm_model:'stale'}
+  const saved=mergeSettingsResponse(initial,next,['llm_agent_enabled','llm_agent_model'])
+  assert.deepEqual(saved,{...next,llm_model:'name'})
+  const cleared={...saved,llm_agent_enabled:false,llm_enabled:false,llm_agent_configured:false,llm_configured:false,llm_key_saved:false}
+  assert.deepEqual(mergeSettingsResponse(saved,cleared,['llm_api_key']),cleared)
+  assert.equal(mergeSettingsResponse(cleared,initial,['llm_model']).llm_agent_configured,true)
+  assert.equal(mergeSettingsResponse(cleared,next,['llm_agent_model']).llm_agent_configured,true)
+})

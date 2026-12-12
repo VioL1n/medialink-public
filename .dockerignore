@@ -30,6 +30,7 @@ frontend/**
 **/*.db-*
 **/*.sqlite*
 **/*.session*
+**/*.strm
 **/*.log
 **/*.log.*
 **/*.pem
@@ -42,3 +43,5 @@ frontend/**
 **/tmdb-images/
 **/mikan-images/
 **/backups/
+**/vault/
+**/local-metadata/

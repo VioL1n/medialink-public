@@ -50,7 +50,7 @@ def merge_results(results):
             for source in result["sources"]:
                 if source not in existing["sources"]:
                     existing["sources"].append(source)
-            for field in ("size", "seeders", "resolution", "password"):
+            for field in ("size", "seeders", "resolution", "password", "published"):
                 if not existing.get(field) and result.get(field):
                     existing[field] = result[field]
             if result.get("matched_queries"):

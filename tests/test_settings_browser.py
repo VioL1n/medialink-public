@@ -26,6 +26,8 @@ def browser_app(tmp_path):
         pytest.fail('Build the frontend before running browser tests')
     store, vault = Store(tmp_path / 'state.db'), MemoryVault()
     app = create_app(store, vault, start_workers=False, frontend_dist=dist)
+    # These browser fixtures provide their own offline homepage. Douban scenarios opt in explicitly.
+    app.state.home.douban = None
     app.state.tmdb.state = AsyncMock(return_value={'tmdb_configured': True, 'tmdb_auth_type': 'token'})
     app.state.tmdb.search = AsyncMock(return_value={'items': [], 'updated': 1, 'stale': False})
     app.state.tmdb.detail = AsyncMock(return_value={
@@ -37,11 +39,10 @@ def browser_app(tmp_path):
         return preview_snapshot(key.split(":", 1)[1], None, [{"path": "movie.1080p.mkv", "size": 1234}])
     app.state.magnets.resolve = AsyncMock(side_effect=magnet_preview)
     app.state.nyaa.search = AsyncMock(return_value=[])
-    app.state.telegram.search = AsyncMock(return_value=[])
+    app.state.torbt.search = AsyncMock(return_value=[])
     app.state.knaben.search = AsyncMock(return_value=[])
     app.state.limetorrents.search = AsyncMock(return_value=[])
-    app.state.home.local.home = AsyncMock(return_value={"origin": "local", "featured": [], "sections": [], "errors": []})
-    app.state.tmdb.image = AsyncMock(return_value=(b"", "image/png"))
+    app.state.telegram.search = AsyncMock(return_value=[])
     listener = socket.socket()
     listener.bind(('127.0.0.1', 0))
     listener.listen(128)
@@ -69,7 +70,7 @@ def sign_in(page, base, setup=False):
 
 
 def test_settings_drafts_sources_and_mobile_layout(browser_app):
-    base, app, store, tmp_path = browser_app
+    base, _, store, tmp_path = browser_app
     with sync_playwright() as p:
         browser = p.chromium.launch()
         context = browser.new_context(viewport={'width': 1280, 'height': 900})
@@ -85,10 +86,17 @@ def test_settings_drafts_sources_and_mobile_layout(browser_app):
 
         page.on('request', record)
         sign_in(page, base, setup=True)
-        for name in ['Knaben', 'LimeTorrents']:
+        expect(page.get_by_text('TorBT 可能公开', exact=False)).to_be_visible()
+        expect(page.locator('.settings-source-option b')).to_have_text([
+            'TorBT', 'Knaben', 'LimeTorrents', 'Nyaa', 'Telegram 频道',
+        ])
+        for name in ['TorBT', 'Knaben', 'LimeTorrents']:
             page.get_by_label('启用 '+name, exact=True).uncheck()
+        expect(page.get_by_text('TorBT 可能公开', exact=False)).not_to_be_visible()
         page.get_by_label('普通搜索默认开启 TMDB 片名辅助').uncheck()
         page.get_by_role('tab', name='目录与网络').click()
+        expect(page.get_by_label('由 MediaLink 刮削本地元数据')).to_be_checked()
+        page.get_by_label('由 MediaLink 刮削本地元数据').uncheck()
         page.get_by_label('代理地址', exact=True).fill('socks5://127.0.0.1:7890')
         page.get_by_role('tab', name='服务连接').click()
         page.get_by_text('个人账号 API 模式（可选）', exact=True).click()
@@ -99,10 +107,15 @@ def test_settings_drafts_sources_and_mobile_layout(browser_app):
         expect(page.locator('#settings-panel-search').get_by_role('status')).to_have_text('设置已保存')
         assert store.settings()['enabled_search_sources'] == ['nyaa', 'telegram']
         assert store.settings()['proxy'] == '' and store.settings()['telegram_api_id'] == ''
-        assert set(patches[-1]) == {'enabled_search_sources', 'default_use_tmdb', 'knaben_url', 'limetorrents_url', 'nyaa_url', 'mikan_url', 'yts_url', 'eztv_url'}
+        assert set(patches[-1]) == {
+            'enabled_search_sources', 'default_use_tmdb',
+            'torbt_url', 'knaben_url', 'limetorrents_url', 'nyaa_url', 'mikan_url', 'yts_url', 'eztv_url',
+        }
+        assert store.settings()['local_metadata'] is True
         page.screenshot(path=str(tmp_path/'settings-desktop.png'), full_page=True)
         page.get_by_role('tab', name='目录与网络').click()
         expect(page.get_by_label('代理地址', exact=True)).to_have_value('socks5://127.0.0.1:7890')
+        expect(page.get_by_label('由 MediaLink 刮削本地元数据')).not_to_be_checked()
         page.get_by_role('tab', name='服务连接').click()
         expect(page.get_by_label('API ID', exact=True)).to_have_value('123456')
         expect(page.get_by_label('API Hash', exact=True)).to_have_value('draft-hash')
@@ -197,22 +210,4 @@ def test_password_form_and_sse_logout_other_browser(browser_app):
         expect(page.get_by_role('heading', name='默认搜索源', exact=True)).to_be_visible()
         first.close()
         second.close()
-        browser.close()
-
-
-def test_independent_home_empty_state_and_four_source_settings(browser_app):
-    base, app, _, tmp_path = browser_app
-    with sync_playwright() as p:
-        browser = p.chromium.launch()
-        page = browser.new_page(viewport={"width": 390, "height": 844})
-        sign_in(page, base, setup=True)
-        page.goto(base + '/#/discover')
-        expect(page.get_by_text('暂时没有新收录的资源，可在设置中配置 TMDB 并添加 Telegram 频道。', exact=True)).to_be_visible()
-        assert app.state.home.local.home.await_count > 0
-        page.get_by_role('button', name='设置', exact=True).click()
-        expect(page.locator('.settings-source-option')).to_have_count(4)
-        assert page.locator('.settings-source-option b').all_text_contents() == ['Knaben', 'LimeTorrents', 'Nyaa', 'Telegram 频道']
-        assert page.get_by_label('首页数据来源', exact=True).count() == 0
-        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        page.screenshot(path=str(tmp_path / 'four-sources-mobile.png'), full_page=True)
         browser.close()

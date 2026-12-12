@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from medialink.app import create_app, password_hash
-from medialink.cli import initialize_password
+from medialink.cli import initialize_password, main
 from medialink.clients import readonly_database
 from medialink.core import DEFAULTS, SERVICE, Problem, Store, Vault
 from medialink.file_vault import FileVault
@@ -94,12 +94,15 @@ def test_container_environment_defaults_do_not_override_saved_settings(monkeypat
     monkeypatch.setenv('MEDIALINK_OPENLIST_URL', 'http://openlist:5244')
     monkeypatch.setenv('MEDIALINK_OPENLIST_DB', '/openlist-data/data.db')
     monkeypatch.setenv('MEDIALINK_STRM_LOCAL', '/strm')
+    monkeypatch.setenv('MEDIALINK_MEDIA_ROOT', '/115/custom')
     monkeypatch.setenv('MEDIALINK_ENABLED_SEARCH_SOURCES', 'nyaa,telegram,nyaa')
     store = Store(tmp_path/'state.db')
     assert store.settings()['openlist_url'] == 'http://openlist:5244'
     assert store.settings()['strm_local'] == '/strm'
+    assert store.settings()['last_target'] == '/115/custom'
     assert store.settings()['enabled_search_sources'] == ['nyaa', 'telegram']
-    store.configure({'openlist_url': 'http://custom:5244', 'enabled_search_sources': []})
+    store.configure({'openlist_url': 'http://custom:5244', 'enabled_search_sources': [], 'last_target': '/115/custom/TV'})
+    assert Store(store.path).settings()['last_target'] == '/115/custom/TV'
     assert Store(store.path).settings()['openlist_url'] == 'http://custom:5244'
     assert Store(store.path).settings()['enabled_search_sources'] == []
     assert DEFAULTS['openlist_url'] == 'http://127.0.0.1:5244'
@@ -142,6 +145,60 @@ def test_cli_password_matches_http_login_and_does_not_allow_web_setup(monkeypatc
         assert client.get('/api/v1/settings').status_code == 200
         with pytest.raises(Problem, match='已设置'):
             initialize_password(vault, prompt=lambda _: pytest.fail('must not prompt again'))
+
+
+def test_cli_password_status_and_repeatable_setup(monkeypatch, tmp_path, capsys):
+    vault = file_vault(monkeypatch, tmp_path)
+    answers = iter(['fake-install-password'] * 2)
+    monkeypatch.setattr('medialink.cli.getpass.getpass', lambda _: next(answers))
+    with pytest.raises(SystemExit) as unset:
+        main(['password-status'])
+    assert unset.value.code == 3
+    assert not vault.get('password')
+    main(['init-password', '--if-unset'])
+    record = vault.get('password')
+    assert record
+    monkeypatch.setattr('medialink.cli.getpass.getpass', lambda _: pytest.fail('must not prompt again'))
+    main(['password-status'])
+    main(['init-password', '--if-unset'])
+    with pytest.raises(SystemExit) as duplicate:
+        main(['init-password'])
+    assert duplicate.value.code == 1
+    assert vault.get('password') == record
+    out, err = capsys.readouterr()
+    assert '跳过初始化' in out
+    for secret in ['fake-install-password', *json.loads(record).values()]:
+        assert secret not in out + err
+
+
+@pytest.mark.parametrize('args', [['password-status'], ['init-password', '--if-unset']])
+def test_cli_reports_unreadable_vault_instead_of_skipping(monkeypatch, tmp_path, args):
+    vault = file_vault(monkeypatch, tmp_path)
+    vault.set('password', 'original')
+    key = tmp_path/'vault/master.key'
+    key.unlink()
+    monkeypatch.setattr('medialink.cli.getpass.getpass', lambda _: pytest.fail('must not prompt'))
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 1
+    assert not key.exists()
+
+
+@pytest.mark.parametrize('if_unset', [False, True])
+def test_cli_cannot_overwrite_an_initialization_completed_while_prompting(monkeypatch, tmp_path, if_unset):
+    vault = file_vault(monkeypatch, tmp_path)
+
+    def prompt(_):
+        if not vault.get('password'):
+            Vault().set('password', 'first-writer')
+        return 'second-password'
+
+    if if_unset:
+        assert initialize_password(vault, prompt=prompt, if_unset=True) is False
+    else:
+        with pytest.raises(Problem, match='已设置'):
+            initialize_password(vault, prompt=prompt)
+    assert vault.get('password') == 'first-writer'
 
 
 @pytest.mark.parametrize('password,confirmation', [('short', 'short'), ('abcdefgh', 'different'), ('a'*201, 'a'*201)])

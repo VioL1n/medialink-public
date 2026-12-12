@@ -42,6 +42,23 @@ def safe_relative_path(path):
     return path
 
 
+def torrent_entries(torrent, flags):
+    """Use the same libtorrent layout for uploaded files and resolved magnets."""
+    storage = torrent.layout()
+    if storage.num_files() > MAX_FILES:
+        raise Problem("种子内容超过 20,000 个文件", 422)
+    files = []
+    for index in range(storage.num_files()):
+        attrs = storage.file_flags(index)
+        if attrs & flags.flag_symlink:
+            raise Problem("种子包含不支持的符号链接", 422)
+        if not attrs & flags.flag_pad_file:
+            files.append({"path": storage.file_path(index), "size": storage.file_size(index)})
+    if not any(file["size"] > 0 for file in files):
+        raise Problem("种子没有可入库的有效文件", 422)
+    return files
+
+
 def preview_snapshot(infohash, root, files):
     if not files or len(files) > MAX_FILES:
         raise Problem("磁力文件列表为空或超过 20,000 个文件", 422)
@@ -96,6 +113,11 @@ class MagnetPreviews:
         cached = self.store.cached_metadata(self.cache_key(key))
         return cached["data"] if cached and cached["expires"] > time.time() else None
 
+    def remember(self, preview):
+        # A local .torrent and a resolved magnet share the same selection and naming flow.
+        key = "magnet:" + preview["infohash"]
+        self.store.cache_metadata(self.cache_key(key), preview, PREVIEW_TTL)
+
     async def preview(self, link, wait=...):
         key = resource_key(link)
         if not key.startswith("magnet:"):
@@ -128,7 +150,7 @@ class MagnetPreviews:
                     data = await self.resolve(link, key)
             except TimeoutError:
                 raise Problem("磁力元数据解析超时，暂未找到可用节点，请重试或直接确认入库", 502) from None
-            self.store.cache_metadata(self.cache_key(key), data, PREVIEW_TTL)
+            await blocking(self.remember, data)
             return data
 
     async def close(self):
@@ -251,17 +273,7 @@ class MagnetPreviews:
                 if info:
                     if str(info.info_hashes().v1) != infohash:
                         raise Problem("磁力元数据与链接的 BTIH 不符", 422)
-                    storage = info.files()
-                    if storage.num_files() > MAX_FILES:
-                        raise Problem("磁力内容超过 20,000 个文件", 422)
-                    files = []
-                    for index in range(storage.num_files()):
-                        flags = storage.file_flags(index)
-                        if flags & lt.file_storage.flag_symlink:
-                            raise Problem("磁力资源包含不支持的符号链接", 422)
-                        if not flags & lt.file_storage.flag_pad_file:
-                            files.append({"path": storage.file_path(index), "size": storage.file_size(index)})
-                    return preview_snapshot(infohash, info.name(), files)
+                    return preview_snapshot(infohash, info.name(), torrent_entries(info, lt.file_storage))
                 status = await blocking(handle.status)
                 if status.errc.value():
                     raise Problem("磁力元数据暂时无法解析，请重试或直接确认入库", 502)

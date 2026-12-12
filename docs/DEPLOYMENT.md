@@ -4,7 +4,7 @@
 
 ## 1. 开始前准备
 
-你需要一台保持开机、已经登录桌面的 Mac，以及可下载安装包的网络。首次安装需要下载 Python 依赖和前端依赖，耗时取决于网络。
+你需要一台保持开机、已经登录桌面的 Mac，以及可下载安装包的网络。首次安装需要下载 Python 和前端依赖，耗时取决于网络。
 
 在“应用程序 → 实用工具”打开“终端”。后面的代码框是终端命令，逐块粘贴并按回车；看到上一条命令结束、重新出现输入提示后，再执行下一块。网页地址则填进浏览器地址栏。
 
@@ -75,16 +75,16 @@ uv python install 3.12
 ```sh
 mkdir -p "$HOME/Applications"
 cd "$HOME/Applications"
-git clone https://github.com/VioL1n/medialink-public.git medialink
-cd medialink
+git clone https://github.com/VioL1n/medialink-public.git
+cd medialink-public
 ls
 ```
 
-成功后能看到 `README.md`、`backend`、`frontend`、`scripts`、`pyproject.toml` 和 `uv.lock`。仓库发布前可能无法克隆，也可由维护者提供源码压缩包。
+成功后能看到 `README.md`、`backend`、`frontend`、`scripts`、`pyproject.toml` 和 `uv.lock`。请确认 `scripts/install.sh` 存在。原生安装需要完整源码，`MediaLink-Compose.zip` 用于 [Docker 部署](DOCKER.md)。
 
 如果使用 GitHub 的“Code → Download ZIP”，解压后用终端进入实际解压目录，再执行下一节。不要进入 `frontend` 或 `backend` 子目录运行安装脚本。ZIP 下载的目录不支持后面的 `git pull` 更新方式。
 
-若提示 `destination path 'medialink' already exists`，说明该位置已有目录。先确认是不是原有安装；是的话直接 `cd "$HOME/Applications/medialink"`，不要删除它重新开始。
+若提示 `destination path 'medialink-public' already exists`，说明该位置已有目录。先确认是不是原有安装；是的话直接 `cd "$HOME/Applications/medialink-public"`，不要删除它重新开始。
 
 ## 4. 安装并启动 MediaLink
 
@@ -110,7 +110,7 @@ MediaLink is running at http://127.0.0.1:8766
 
 启动脚本会写入 `~/Library/LaunchAgents/asia.viol1n.medialink.plist`，以当前用户身份运行，并在下次登录桌面时自动启动。关闭终端不会结束后台服务；Mac 休眠、关机或退出该用户后，不能继续提供正常后台处理。
 
-`deploy/` 中的 plist 是现有环境样例，含固定路径。**不要手动复制它**，让 `scripts/start.sh` 按你的项目位置生成。
+启动配置由 `scripts/start.sh` 按当前项目位置生成，移动项目目录后请重新运行该脚本。
 
 ## 5. 打开页面与首次验证
 
@@ -191,7 +191,7 @@ OpenList 媒体：/115/infuse/电影/演示影片/影片.mkv
 | OpenList 配置数据库 | OpenList 实际数据目录中的 `data.db` **完整路径**；去自己的 OpenList 启动配置中确认，不要猜测或复制数据库到 Git 仓库 |
 | OpenList Token | 从自己的 OpenList 管理后台取得并粘贴；留空会保留已有值，或尝试只读获取本机数据库令牌 |
 | Emby 地址 | 同机默认 `http://127.0.0.1:8096`，其他设备填其可访问地址 |
-| Emby API Key | 在自己的 Emby 管理后台创建后粘贴；新安装建议明确填写，默认的钥匙串复用项是作者环境的兼容配置 |
+| Emby API Key | 在自己的 Emby 管理后台创建后粘贴，入库结束时需要用此密钥刷新媒体库 |
 
 点击“保存连接配置”。配置数据库不只是为了读取 Token：115 账号验证、原生离线任务核对和部分 STRM 路径兼容也会使用它。保持 OpenList 数据库原有位置，并确保当前 macOS 用户能够读取。
 
@@ -208,7 +208,7 @@ OpenList 媒体：/115/infuse/电影/演示影片/影片.mkv
 
 点击“保存目录与网络”。各组分别保存，点击连接检测不会替你保存其他组的草稿。存在活动任务时，目录映射会被锁定；先处理任务再调整。
 
-默认本地 STRM 路径按当前用户主目录计算；仍需以实际 OpenList 配置核对并修改。`mount_root` 默认 `/115`，`last_target` 默认 `/115/infuse`；新手保留这组根目录，在入库位置选择器里选择媒体根下的分类目录即可。
+请核对实际安装目录，尤其是 OpenList 数据库和本地 STRM 输出路径。`mount_root` 默认 `/115`，`last_target` 默认 `/115/infuse`；新手保留这组根目录，在入库位置选择器里选择媒体根下的分类目录即可。
 
 ### 6.4 115 分享转存登录与连接检查
 
@@ -225,7 +225,7 @@ OpenList 媒体：/115/infuse/电影/演示影片/影片.mkv
 | TMDB 影片资料 | 在 [TMDB API 设置](https://www.themoviedb.org/settings/api) 获取自己的 Read Access Token（推荐）或 API Key；在“服务连接 → TMDB 影视资料”选类型、填写、保存并检测。成功显示已配置且检测通过；网络异常先检查代理。未配置时仍可原词搜资源 |
 | Telegram 公开频道 | 在频道页添加有网页预览的 `@频道名` 或 `t.me/s/频道名`，选择公开网页模式。无需个人 API 和登录；成功后能看到同步状态和索引数量。每 5 分钟检查更新，仅覆盖可见历史，不保证频道全部历史 |
 | Telegram API 模式 | 按需在 [my.telegram.org](https://my.telegram.org) 获取自己的 API ID/Hash，保存后按页面提示登录；只同步账号能访问的频道。没有此需求可一直不配置 |
-| 大模型辅助命名 | 可选，默认关闭。填写自己服务商的兼容 Base URL、模型 ID 和 API Key，保存并检测；Base URL 不包含 `/chat/completions`。例如 `https://api.example.com/v1`、`your-model-id`、`YOUR_API_KEY` 都是假值，必须替换。检测和识别可能收费，并会发送相对文件路径与影片资料 |
+| 大模型服务 | [首页入库助手](USAGE.md#首页入库助手)与辅助命名有独立开关，默认均关闭。选择“OpenAI 官方”会自动使用 `https://api.openai.com/v1`。选择“自定义（OpenAI 兼容）”时填写服务商提供的 Base URL，保留路径前缀，省略 `/chat/completions`。填写支持 Chat Completions 的模型 ID 和 API Key，保存后检测。助手可单独指定模型 ID，留空沿用主模型。检测、对话和识别可能收费，对话会发送脱敏后的需求和候选摘要，辅助命名会发送相对文件路径与影片资料 |
 
 不要把 Cookie、验证码、API Hash、Token 或真实账号密码发到 GitHub Issue。未登录的来源可暂时在“搜索偏好”关闭；连接失败不需要重新安装整个项目。
 
@@ -288,6 +288,7 @@ UV_BIN="$(command -v uv)" ./scripts/install.sh
 | --- | --- | --- |
 | SQLite 设置、频道索引和任务记录 | 是 | 备份中仍有私人索引与设置，请妥善保管 |
 | 钥匙串凭据和任务加密密钥 | 否 | 迁移时保留/迁移原 macOS 钥匙串，不能只复制 `.db` |
+| 本地 NFO 和封面恢复缓存 | 否 | 将应用数据目录下的 `local-metadata/` 与同一时期的数据库一起备份 |
 | TMDB/蜜柑图片缓存与日志 | 否 | 位于应用数据目录，可与完整备份一起保存 |
 | 115 云端媒体、OpenList 数据库、STRM 与 Emby 配置 | 否 | 分别按照对应服务的方法备份 |
 

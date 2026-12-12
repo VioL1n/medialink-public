@@ -156,3 +156,44 @@ def test_discover_routes_authentication_validation_and_existing_tasks(tmdb):
         assert client.get("/api/v1/tmdb/discover?year_to=10000").status_code == 422
         assert client.get("/api/v1/tmdb/discover?include_genres=999").status_code == 422
         assert client.get("/api/v1/tasks").status_code == 200
+
+
+async def test_discover_ranking_status_dates_and_cache_separation(tmdb):
+    from datetime import datetime, timedelta, timezone
+
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    calls = configure(tmdb)
+    await tmdb.discover(sort="rating", min_rating=7.5, status="released")
+    params = calls[-1].url.params
+    assert params["sort_by"] == "vote_average.desc" and params["vote_count.gte"] == "20"
+    assert params["vote_average.gte"] == "7.5" and params["primary_release_date.lte"] == today.isoformat()
+    await tmdb.discover(sort="newest", status="upcoming")
+    params = calls[-1].url.params
+    assert params["sort_by"] == "primary_release_date.asc"
+    assert params["primary_release_date.gte"] == (today + timedelta(days=1)).isoformat()
+    await tmdb.discover("tv", sort="newest", status="airing")
+    params = calls[-1].url.params
+    assert params["first_air_date.lte"] == today.isoformat()
+    assert params["sort_by"] == "first_air_date.desc" and params["with_status"] == "0"
+    await tmdb.discover("tv", sort="votes", status="ended", year_to=2010)
+    params = calls[-1].url.params
+    assert params["first_air_date.lte"] == "2010-12-31"
+    assert params["sort_by"] == "vote_count.desc" and params["with_status"] == "3"
+    before = len(calls)
+    assert (await tmdb.discover("tv", status="upcoming", year_to=2010))["items"] == []
+    await tmdb.discover(sort="rating", min_rating=7.5, status="released")
+    assert len(calls) == before
+    await tmdb.discover(sort="rating", min_rating=8, status="released")
+    assert len(calls) == before + 1
+
+
+def test_discover_sort_and_status_api_validation(tmdb):
+    app = create_app(tmdb.store, tmdb.vault, start_workers=False)
+    calls = configure(app.state.tmdb)
+    with TestClient(app) as client:
+        authenticate(client)
+        for query in ["sort=bad", "min_rating=10.5", "min_rating=-1", "status=ended", "media_type=tv&status=released"]:
+            assert client.get("/api/v1/tmdb/discover?" + query).status_code == 422
+        assert not calls
+        response = client.get("/api/v1/tmdb/discover?sort=rating&min_rating=7&status=released")
+        assert response.status_code == 200 and calls[-1].url.params["vote_average.gte"] == "7.0"

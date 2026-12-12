@@ -26,7 +26,8 @@ export function mergeSettingsResponse(previous: SettingsValues, next: SettingsVa
   if (['llm_api_key','llm_base_url','llm_model'].some(key => affected.has(key))) {
     affected.add('llm_key_saved'); affected.add('llm_configured')
   }
-  if (affected.has('llm_api_key')) affected.add('llm_enabled')
+  if (affected.has('llm_configured') || affected.has('llm_agent_model')) affected.add('llm_agent_configured')
+  if (affected.has('llm_api_key')) { affected.add('llm_enabled'); affected.add('llm_agent_enabled') }
   if (affected.has('telegram_api_hash')) affected.add('telegram_hash_saved')
   return copySettings({...previous, ...Object.fromEntries([...affected].filter(key => Object.hasOwn(next, key)).map(key => [key, next[key]]))})
 }

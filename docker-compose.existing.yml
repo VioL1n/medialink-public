@@ -1,0 +1,59 @@
+# 已有 OpenList 与 Emby 时单独使用此文件，不要与三应用版合并。
+# 复制 .env.existing.example 为 .env.existing 并替换示例地址与路径。
+# docker compose --env-file .env.existing -f docker-compose.existing.yml up -d --build
+name: medialink-existing
+
+services:
+  medialink:
+    image: "${COMPOSE_PROJECT_NAME:-medialink-existing}:local"
+    pull_policy: build
+    build:
+      context: .
+      target: medialink
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:24-bookworm-slim}
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim-bookworm}
+        UV_IMAGE: ${UV_IMAGE:-ghcr.io/astral-sh/uv:0.12.13}
+    init: true
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Etc/UTC}
+      MEDIALINK_DATA: /data
+      MEDIALINK_VAULT_BACKEND: file
+      MEDIALINK_VAULT_DIR: /data/vault
+      MEDIALINK_SETUP_MODE: cli
+      MEDIALINK_ENABLED_SEARCH_SOURCES: torbt,knaben,limetorrents,nyaa,telegram
+      MEDIALINK_OPENLIST_URL: ${OPENLIST_URL:?请填写容器可访问的 OpenList 地址}
+      MEDIALINK_OPENLIST_DB: /openlist-data/data.db
+      MEDIALINK_EMBY_URL: ${EMBY_URL:?请填写容器可访问的 Emby 地址}
+      MEDIALINK_MEDIA_ROOT: /115/infuse
+      MEDIALINK_STAGING_ROOT: /115/MediaLinkStaging
+      MEDIALINK_STRM_ROOT: /115Strm/infuse
+      MEDIALINK_STRM_LOCAL: /strm
+    ports:
+      - "${MEDIALINK_BIND_IP:-127.0.0.1}:${MEDIALINK_PORT:-8766}:8766"
+    volumes:
+      - medialink-data:/data
+      - type: bind
+        source: ${OPENLIST_DATA_DIR:?请填写含 data.db 的宿主机目录绝对路径}
+        target: /openlist-data
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${STRM_DIR:?请填写宿主机 STRM 输出根目录绝对路径}
+        target: /strm
+        read_only: false
+        bind:
+          create_host_path: false
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  medialink-data:

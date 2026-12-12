@@ -4,7 +4,7 @@ import {Loader2,RefreshCw} from 'lucide-vue-next'
 import MagnetTree from './MagnetTree.vue'
 import {defaultMagnetFiles,fileBytes,magnetTree,toggleFiles} from './magnetTree'
 import type {MagnetPreview,MagnetSelection,RequestFn} from './types'
-const props=defineProps<{link:string;request:RequestFn;modelValue:MagnetSelection|null;disabled?:boolean;autoNaming?:boolean}>()
+const props=defineProps<{link:string;initialPreview?:MagnetPreview;request:RequestFn;modelValue:MagnetSelection|null;disabled?:boolean;autoNaming?:boolean}>()
 const emit=defineEmits<{'update:modelValue':[selection:MagnetSelection|null];ready:[ready:boolean]}>()
 const preview=ref<MagnetPreview|null>(null), chosen=ref<string[]>([]), loading=ref(false), error=ref('')
 const selected=computed(()=>new Set(chosen.value))
@@ -20,9 +20,13 @@ function publish(){
   emit('ready',!preview.value||selectedFiles.value.some(file=>file.kind==='video'))
 }
 async function load(){
-  const token=++generation;controller?.abort();controller=new AbortController()
-  preview.value=null;chosen.value=[];error.value='';loading.value=true;publish()
-  const started=Date.now();elapsed.value=0;stopTimer();timer=window.setInterval(()=>{elapsed.value=Math.round((Date.now()-started)/1000)},1000)
+  const token=++generation;controller?.abort();stopTimer()
+  preview.value=props.initialPreview??null
+  chosen.value=preview.value?defaultMagnetFiles(preview.value.files):[]
+  error.value='';loading.value=!preview.value;publish()
+  if(preview.value)return
+  controller=new AbortController()
+  const started=Date.now();elapsed.value=0;timer=window.setInterval(()=>{elapsed.value=Math.round((Date.now()-started)/1000)},1000)
   try{
     let result:MagnetPreview
     // The server keeps resolving after a request times out; asking again resumes it.
@@ -37,12 +41,12 @@ async function load(){
 }
 function selectAll(){chosen.value=preview.value?.files.map(file=>file.id)||[]}
 watch(chosen,publish,{deep:true})
-watch(()=>props.link,load,{immediate:true})
+watch([()=>props.link,()=>props.initialPreview],load,{immediate:true})
 onUnmounted(()=>{generation++;controller?.abort();stopTimer()})
 </script>
 <template>
   <section class="magnet-picker" aria-label="磁力文件预览">
-    <b>磁力内的文件</b>
+    <b>{{initialPreview?'种子内的文件':'磁力内的文件'}}</b>
     <p v-if="loading" class="modal-note" role="status"><Loader2 class="spin" :size="15"/>正在解析文件列表{{elapsed>=5?`（已 ${elapsed} 秒）`:''}}，可直接确认入库…</p>
     <template v-else-if="error"><p class="error-text" role="alert">{{error}}</p><div class="magnet-controls"><button type="button" class="outline" :disabled="disabled" @click="load"><RefreshCw :size="14"/>重试解析</button></div></template>
     <p v-if="!preview" class="modal-note">文件列表只用于提前查看和调整。{{autoNaming?'不等待也可以确认：115 下载完成后会按实际文件自动筛掉广告和无关文件。':'未勾选自动规范命名时，将整包按原名入库。'}}</p>

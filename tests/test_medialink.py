@@ -427,14 +427,14 @@ def test_login_origin_and_private_api(client):
 
 def test_public_hostname_allowlist(client, monkeypatch):
     monkeypatch.delenv('MEDIALINK_ALLOWED_HOSTS', raising=False)
-    headers = {"Host": "media.example.com:8766"}
+    headers = {"Host": "public.example.org:8766"}
     assert client.get('/api/v1/health', headers=headers).status_code == 403
     authenticate(client)
     assert client.patch('/api/v1/settings', json={"public_access_enabled": True,
-                                                "public_access_hosts": "media.example.com"}).status_code == 200
+                                                "public_access_hosts": "public.example.org"}).status_code == 200
     assert client.get('/api/v1/health', headers=headers).status_code == 200
-    assert client.get('http://media.example.com:8766/api/v1/tasks').status_code == 401
-    assert client.post('/api/v1/auth/login', headers={**headers, "Origin": "http://media.example.com:8766"},
+    assert client.get('http://public.example.org:8766/api/v1/tasks').status_code == 401
+    assert client.post('/api/v1/auth/login', headers={**headers, "Origin": "http://public.example.org:8766"},
                        json={"password": "test-password-123"}).status_code == 200
     assert client.post('/api/v1/auth/login', headers={**headers, "Origin": "https://evil.example"},
                        json={"password": "test-password-123"}).status_code == 403

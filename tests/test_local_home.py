@@ -1,10 +1,22 @@
+import asyncio
+from collections import Counter
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from medialink.anime import MIKAN_TIME
 from medialink.core import Problem, Store
-from medialink.local_home import LocalHome, parse_post, telegram_entries
+from medialink.local_home import (
+    LINK_QUOTAS,
+    MAX_LINKED,
+    LocalHome,
+    candidates,
+    entry,
+    parse_post,
+    release_entries,
+    telegram_entries,
+    worth_linking,
+)
 from medialink.tmdb import TMDB
 from medialink.web_sources import Eztv, Yts
 from test_medialink import MemoryVault
@@ -72,6 +84,7 @@ def test_parse_post_reads_channel_formats():
     assert parsed("🎬 空枪 (2026) 空枪 (2026)[杜比视界+SDR]{tmdbid-1567937}", "title", "tmdb_id", "dv") == (
         "空枪", 1567937, True)
     assert parsed("🎬 某片 (2026) HDTC 枪版", "cam") == (True,)
+    assert parsed("🎬 某片 (2026) {tmdbid-0}", "tmdb_id") == (None,)
     assert parsed("🎬 某片 (2026) 1080p DTS-HD MA", "cam", "quality") == (False, "1080P")
     assert parse_post("Telegram必备的搜索引擎，极搜JISOU帮你精准找到") is None
     assert parse_post("#互推") is None and parse_post("") is None
@@ -81,17 +94,17 @@ def test_telegram_entries_group_posts_and_count_each_share_once():
     since = at(days=14).timestamp()
     messages = [
         {"body": f"📺 嫁金钗 ({YEAR}) S01E16 4K", "published": at(1).isoformat(), "resources": [share("a")]},
-        {"body": f"🎬 嫁金钗 ({YEAR}) 4K", "published": at(2).isoformat(), "resources": [share("a"), share("b")]},
+        {"body": f"📺 嫁金钗 ({YEAR}) 4K", "published": at(2).isoformat(), "resources": [share("a"), share("b")]},
         {"body": f"📺 嫁金钗 ({YEAR}) S01E01", "published": at(days=20).isoformat(), "resources": [share("c")]},
         {"body": f"🎬 枪版片 ({YEAR}) HDTS", "published": at(1).isoformat(), "resources": [share("d")]},
         {"body": f"🎬 无资源 ({YEAR})", "published": at(1).isoformat(), "resources": []},
     ]
     entries = telegram_entries(messages, since)
-    assert set(entries) == {f"tg:嫁金钗:{YEAR}", f"tg:枪版片:{YEAR}"}
-    drama = entries[f"tg:嫁金钗:{YEAR}"]
+    assert set(entries) == {f"tg:嫁金钗:{YEAR}:tv", f"tg:枪版片:{YEAR}:movie"}
+    drama = entries[f"tg:嫁金钗:{YEAR}:tv"]
     assert drama["kind"] == "tv" and drama["episode"] == (1, 16) and drama["quality"] == "4K"
     assert drama["shares"] == {"share:115:a", "share:115:b"} and drama["time"] == at(1).timestamp()
-    assert drama["curated"] and drama["real"] and not entries[f"tg:枪版片:{YEAR}"]["real"]
+    assert drama["curated"] and drama["real"] and not entries[f"tg:枪版片:{YEAR}:movie"]["real"]
 
 
 def test_yts_and_eztv_rows_keep_valid_torrents_only():
@@ -215,17 +228,20 @@ def local(tmp_path):
     return LocalHome(store, tmdb, yts, eztv, anime)
 
 
-async def test_local_home_merges_filters_and_orders_recent_resources(local):
+async def test_local_home_merges_filters_and_orders_recent_releases(local):
     result = await local.home()
     sections = {section["key"]: section["items"] for section in result["sections"]}
     assert result["errors"] == [] and result["origin"] == "local"
     # Within one day titles with 115 shares lead; then the newest resource first.
-    assert [item["title"] for item in sections["movie"]] == ["空枪", "火遮眼", "监狱雄心"]
+    assert [item["title"] for item in sections["movie"]] == ["空枪", "火遮眼", "监狱雄心", "冷门片"]
     assert [item["title"] for item in sections["tv"]] == ["嫁金钗", "紧急呼救"]
     assert [item["title"] for item in sections["anime"]] == ["赛博朋克：边缘行者", "药屋少女的呢喃"]
     drama = sections["tv"][0]
     assert drama["counts"] == {"magnet": 2, "cloud": 2, "online": 0} and drama["status"] == "更新至第17集"
-    assert drama["media"] == {"type": "tv", "id": 21} and drama["qualities"] == ["4K"]
+    # Only episodes 15 and 16 are marked 4K. Do not advertise that for episode 17.
+    assert drama["media"] == {"type": "tv", "id": 21} and drama["qualities"] == []
+    assert drama["origins"] == ["eztv", "telegram"]
+    assert sections["tv"][1]["year"] == 2018 and sections["tv"][1]["updated_year"] == YEAR
     assert drama["ratings"] == {"tmdb": 7.5} and drama["heat"] is None and drama["tags"] == ["大陆", "剧情"]
     movie = sections["movie"][2]
     assert movie["ratings"] == {"tmdb": 7.5, "imdb": 6.8} and movie["qualities"] == ["4K"]
@@ -245,7 +261,7 @@ async def test_local_home_merges_filters_and_orders_recent_resources(local):
     again = await local.home()
     assert again["errors"] == ["YTS 暂时无法访问或请求超时，请检查代理"]
     assert {item["title"] for section in again["sections"] for item in section["items"]} == {
-        "空枪", "火遮眼", "监狱雄心", "嫁金钗", "紧急呼救", "赛博朋克：边缘行者", "药屋少女的呢喃"}
+        "空枪", "火遮眼", "监狱雄心", "冷门片", "嫁金钗", "紧急呼救", "赛博朋克：边缘行者", "药屋少女的呢喃"}
     assert local.anime.mikan.feed.await_count == feeds
 
 
@@ -269,3 +285,205 @@ async def test_tmdb_credential_errors_stop_the_build(local):
     with pytest.raises(Problem) as caught:
         await local.home()
     assert caught.value.code == 503
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), Problem("TMDB 暂时无法访问", 502)])
+async def test_continuous_tmdb_failures_abort_instead_of_replacing_the_previous_feed(local, failure):
+    local.resolve = AsyncMock(side_effect=failure)
+    with pytest.raises(Problem, match="连续请求失败"):
+        await local.home()
+    assert local.resolve.await_count == 4
+
+    # Only consecutive failures count. Successful lookups without a match also reset the limit.
+    local.resolve.side_effect = ([failure] * 3 + [None]) * 50
+    with pytest.raises(Problem) as caught:
+        await local.home()
+    assert "连续请求失败" not in caught.value.message
+
+
+def test_candidate_quotas_reserve_and_lend_slots():
+    def pool(kind, count, start):
+        return [entry(f"{kind}-{i}", kind=kind, anime=kind == "anime", time=start - i, magnets={"a"})
+                for i in range(count)]
+
+    entries = pool("movie", 200, 2000) + pool("tv", 200, 4000) + pool("anime", 200, 1000)
+    selected = list(candidates(entries, YEAR, Counter()))
+    assert Counter(item["kind"] for item in selected) == LINK_QUOTAS == {"movie": 80, "tv": 50, "anime": 30}
+    assert [item["key"] for item in selected if item["kind"] == "movie"] == [f"movie-{i}" for i in range(80)]
+    selected = list(candidates(pool("movie", 200, 2000) + pool("tv", 2, 4000), YEAR, Counter()))
+    assert Counter(item["kind"] for item in selected) == {"movie": MAX_LINKED - 2, "tv": 2}
+    # A section that reaches 12 strict matches frees its remaining slots.
+    full = Counter()
+    choices = candidates(entries, YEAR, full)
+    assert next(choices)["kind"] == "tv"
+    full["tv"] = 12
+    assert len([item for item in choices if item["kind"] != "tv"]) == MAX_LINKED - 1
+
+
+def test_movie_initial_filter_before_tmdb():
+    def eligible(year, rating, quality=None, magnets=1):
+        return worth_linking(entry("test", imdb="tt12345", kind="movie", year=year, rating=rating,
+                                   quality=quality, magnets=set(range(magnets))), YEAR)
+
+    assert not eligible(YEAR - 3, 8, "4K")
+    assert not eligible(YEAR, 5.9, "4K")
+    assert eligible(YEAR - 2, 6)
+    assert eligible(YEAR, None, "1080P")
+    assert eligible(YEAR - 1, None, magnets=2)
+    assert not eligible(YEAR, None, "720P")
+    assert not eligible(YEAR - 2, None, "4K")
+
+
+async def test_fill_tiers_keep_strong_titles_first_and_preserve_more(local):
+    popularities = [2.99, 3, 5, 10, 20] + [30] * 12
+    rows = []
+    for i, popularity in enumerate(popularities):
+        imdb = f"tt{i:05}"
+        local.tmdb.imdb[imdb] = {"type": "movie", "id": 200 + i}
+        local.tmdb.titles["movie", 200 + i] = detail(f"片名{i}", popularity=popularity)
+        rows.append({"hash": f"{i:040x}", "item": "imdb:" + imdb, "published": at(i).timestamp(),
+                     "source": "yts", "kind": "movie", "year": YEAR, "quality": "1080P", "rating": None})
+    local.collect = AsyncMock(return_value=(release_entries(rows), []))
+    result = await local.home()
+    items = result["sections"][0]["items"]
+    assert [item["popularity"] for item in items] == [20] + [30] * 12 + [10, 5, 3]
+    assert set(result["resource_index"]) == {item["id"] for item in items}
+    assert all("imdb" not in item["ratings"] for item in items)
+
+
+async def test_index_and_card_deduplicate_sources_without_exposing_links(local):
+    resource = {"kind": "magnet", "key": "magnet:" + "a" * 40, "link": "private", "password": "private"}
+    local.store.put_message("web:demo", 100, f"🎬 监狱雄心 ({YEAR}) 1080P", [resource], at(2).isoformat())
+    result = await local.home()
+    movie = next(item for s in result["sections"] for item in s["items"] if item["id"] == "movie/10")
+    assert movie["counts"]["magnet"] == 1 and movie["origins"] == ["telegram", "yts"]
+    assert movie["qualities"] == ["4K"]
+    refs = result["resource_index"]["movie/10"]
+    assert {"source": "telegram", "channel_id": "web:demo", "message_id": 100, "key": resource["key"],
+            "season": None, "episode": None} in refs
+    assert {"source": "yts", "hash": "a" * 40, "season": None, "episode": None} in refs
+    assert len(refs) == 2 and "private" not in str(result) and resource["key"] not in str(movie)
+
+
+async def test_progress_and_quality_use_latest_valid_episode(local):
+    for i, description in enumerate(["第1季 全12集 4K DV", "S02E01 4K", "S02E03 1080P", "S03E09 4K DV",
+                                     "S02E15 4K", "S00E02 4K"], 100):
+        local.store.put_message("web:demo", i, f"📺 进度剧 ({YEAR}) {description}", [share(str(i))], at(1).isoformat())
+    local.tmdb.titles["tv", 123] = {**detail("进度剧"), "seasons": [
+        {"number": 0, "episodes": 4}, {"number": 1, "episodes": 12}, {"number": 2, "episodes": 10}]}
+    result = await local.home()
+    item = next(i for s in result["sections"] for i in s["items"] if i["id"] == "tv/123")
+    assert item["status"] == "第2季第3集" and item["qualities"] == ["1080P"]
+    assert {i["message_id"]: (i["season"], i["episode"]) for i in result["resource_index"]["tv/123"]} == {
+        100: (1, None), 101: (2, 1), 102: (2, 3), 103: (None, None), 104: (None, None), 105: (0, 2)
+    }
+
+
+async def test_mikan_uses_schedule_season_and_maps_absolute_numbers(local):
+    local.tmdb.titles["tv", 30]["seasons"] = [{"number": i, "episodes": 24} for i in range(1, 4)]
+    result = await local.home()
+    item = next(i for s in result["sections"] for i in s["items"] if i["id"] == "tv/30")
+    assert item["status"] == "第3季第3集"
+    assert result["resource_index"]["tv/30"] == [
+        {"source": "mikan", "hash": "m" * 40, "season": 3, "episode": 3}]
+    local.tmdb.titles["tv", 30]["seasons"].pop()
+    result = await local.home()
+    assert result["resource_index"]["tv/30"][0]["season"] is None
+    assert next(i for s in result["sections"] for i in s["items"] if i["id"] == "tv/30")["status"] is None
+
+
+async def test_parallel_sources_isolate_partial_failures(local):
+    started = asyncio.Event()
+
+    async def yts():
+        await asyncio.wait_for(started.wait(), 1)
+        return [release("a", "imdb:tt100", 1, kind="movie", rating=6.8)]
+
+    async def eztv():
+        started.set()
+        raise TimeoutError
+
+    local.yts.latest, local.eztv.latest = yts, eztv
+    original = local.tmdb.detail
+
+    async def transient_failure(kind, media_id):
+        if media_id == 11:
+            raise Problem("TMDB 暂时无法访问", 502)
+        return await original(kind, media_id)
+
+    local.tmdb.detail = transient_failure
+    result = await local.home()
+    assert result["errors"] == ["EZTV 请求超时", "TMDB 暂时无法访问"]
+    assert "movie/10" in result["resource_index"] and "movie/11" not in result["resource_index"]
+    local.tmdb.detail = AsyncMock(side_effect=Problem("TMDB 凭据无效或无访问权限，请更新凭据", 502))
+    with pytest.raises(Problem, match="凭据"):
+        await local.home()
+
+
+async def test_same_title_distinct_tmdb_ids_do_not_share_references(local):
+    for i in (111, 222):
+        local.tmdb.titles["movie", i] = detail("同名电影")
+        body = f"🎬 同名电影 ({YEAR}) {{tmdbid-{i}}} 1080P"
+        local.store.put_message("web:demo", i, body, [share(str(i))], at(1).isoformat())
+    local.tmdb.titles["movie", 333] = detail("零号电影")
+    local.store.put_message("web:demo", 333, f"🎬 零号电影 ({YEAR}) {{tmdbid-0}}", [share("zero")], at(1).isoformat())
+    result = await local.home()
+    assert "零号电影" in local.tmdb.searched
+    for i in (111, 222, 333):
+        assert [r["message_id"] for r in result["resource_index"][f"movie/{i}"]] == [i]
+
+
+@pytest.mark.parametrize("film,series", [("🎬", "📺"), ("电影｜", "电视剧｜")])
+async def test_untagged_same_year_movie_and_series_are_resolved_separately(local, film, series):
+    for kind in ("movie", "tv"):
+        local.tmdb.titles[kind, 125] = detail("同名作品")
+    for mid, label in [(101, f"{film} 同名作品 ({YEAR}) 1080P"), (102, f"{series} 同名作品 ({YEAR}) S01E02 4K")]:
+        local.store.put_message("web:demo", mid, label, [share(str(mid))], at(1).isoformat())
+    result = await local.home()
+    for kind, mid in [("movie", 101), ("tv", 102)]:
+        assert [ref["message_id"] for ref in result["resource_index"][f"{kind}/125"]] == [mid]
+
+
+async def test_mislabeled_channel_post_rejoins_series_after_tmdb_lookup(local):
+    local.store.put_message("web:demo", 100, f"🎬 嫁金钗 ({YEAR}) 4K", [share("a"), share("x")], at(1).isoformat())
+    result = await local.home()
+    cards = [i for section in result["sections"] for i in section["items"] if i["title"] == "嫁金钗"]
+    assert len(cards) == 1 and cards[0]["id"] == "tv/21" and cards[0]["counts"]["cloud"] == 3
+    assert {ref["message_id"] for ref in result["resource_index"]["tv/21"] if ref["source"] == "telegram"} == {1, 2, 100}
+
+
+async def test_mikan_specials_and_explicit_pairs_override_schedule_and_single_season(local):
+    async def feed(bangumi_id):
+        return [{"hash": char * 40, "title": f"[组] 药屋少女的呢喃 {label} [1080p]", "published": at(1).isoformat()}
+                for char, label in zip("1234", ("OVA 02", "OAD 03", "SP 04", "2x11"))] if bangumi_id == 3001 else []
+
+    local.anime.mikan.feed.side_effect = feed
+    title = local.tmdb.titles["tv", 30]
+    title["seasons"] = [{"number": i, "episodes": 12} for i in range(4)]
+
+    async def read():
+        result = await local.home()
+        item = next(i for s in result["sections"] for i in s["items"] if i["id"] == "tv/30")
+        return item["status"], {r["hash"][0]: (r["season"], r["episode"]) for r in result["resource_index"]["tv/30"]}
+
+    # The schedule says season 3. Explicit numbering takes precedence, including season zero.
+    assert await read() == ("第2季第11集", {"1": (0, 2), "2": (0, 3), "3": (0, 4), "4": (2, 11)})
+    # Re-read cached RSS records with just one regular season and no hint from the schedule.
+    title["seasons"] = title["seasons"][:2]
+    local.anime.schedule.return_value["days"][0]["items"][0]["title"] = "药屋少女的呢喃"
+    assert await read() == ("特别篇第4集", {"1": (0, 2), "2": (0, 3), "3": (0, 4), "4": (None, None)})
+    assert local.anime.mikan.feed.await_count == 2
+
+
+async def test_old_mikan_rows_use_existing_mapping_without_searching_release_name(local):
+    local.anime.schedule = AsyncMock(side_effect=Problem("蜜柑暂时失效", 502))
+    local.store.cache_metadata("mikan:tmdb:3001", {"media": {"type": "tv", "id": 30}}, 3600)
+    local.store.record_releases([
+        release("a", "mikan:3001", 0, source="mikan", kind="anime", title="[Group] Movie S02E01", episode=1),
+        release("b", "mikan:3002", 0, source="mikan", kind="anime", title="[Group] Unlinked S01E05", episode=5)
+    ], at(days=14).timestamp())
+    result = await local.home()
+    assert result["errors"] == ["蜜柑暂时失效"]
+    assert result["resource_index"]["tv/30"][0]["season"] == 2
+    assert "tv/31" not in result["resource_index"]
+    assert not any("[Group]" in query for query in local.tmdb.searched)

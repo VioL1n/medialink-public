@@ -96,11 +96,13 @@ class FileVault:
             _, values = self.load()
             return values.get(service, {}).get(name)
 
-    def set(self, service, name, value):
+    def set(self, service, name, value, *, create_only=False):
         if not isinstance(value, str):
             raise Problem("凭据必须为文本", 422)
         with self.locked():
             cipher, values = self.load()
+            if create_only and name in values.get(service, {}):
+                raise Problem("凭据已设置，不能重复初始化", 409)
             values.setdefault(service, {})[name] = value
             self.save(cipher, values)
 

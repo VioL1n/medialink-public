@@ -6,7 +6,7 @@ import re
 import secrets
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -288,9 +288,17 @@ class TMDB:
         return result
 
     async def discover(self, media_type="movie", include_genres="", exclude_genres="",
-                       year_from=None, year_to=None, country="", original_language="", page=1):
+                       year_from=None, year_to=None, country="", original_language="", page=1,
+                       sort="popular", min_rating=0, status="all"):
         if media_type not in {"movie", "tv"} or not 1 <= page <= 500:
             raise Problem("分类浏览参数无效", 422)
+        date_key = "primary_release_date" if media_type == "movie" else "first_air_date"
+        orders = {"popular": "popularity.desc", "rating": "vote_average.desc",
+                  "newest": date_key + ".desc", "votes": "vote_count.desc"}
+        statuses = {"all", "upcoming", "released"} if media_type == "movie" else {"all", "upcoming", "airing", "ended"}
+        if sort not in orders or status not in statuses or not 0 <= min_rating <= 10:
+            raise Problem("排序、上映状态或最低评分无效", 422)
+
         def genre_ids(value):
             if not value:
                 return set()
@@ -312,16 +320,34 @@ class TMDB:
             raise Problem("出品地区无效", 422)
         if original_language and original_language not in {lang["id"] for lang in options["languages"]}:
             raise Problem("原始语言无效", 422)
-        params = {"language": "zh-CN", "include_adult": False, "sort_by": "popularity.desc", "page": page}
+        params = {"language": "zh-CN", "include_adult": False, "sort_by": orders[sort], "page": page}
+        if min_rating:
+            params["vote_average.gte"] = float(min_rating)
+        if sort == "rating":
+            params["vote_count.gte"] = 20
         if included:
             params["with_genres"] = ",".join(str(g) for g in sorted(included))
         if excluded:
             params["without_genres"] = ",".join(str(g) for g in sorted(excluded))
-        date_key = "primary_release_date" if media_type == "movie" else "first_air_date"
-        if year_from is not None:
-            params[date_key + ".gte"] = f"{year_from:04d}-01-01"
-        if year_to is not None:
-            params[date_key + ".lte"] = f"{year_to:04d}-12-31"
+        # Keep date bounds in the same timezone as the release feed, including on UTC containers.
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        start = f"{year_from:04d}-01-01" if year_from else ""
+        end = f"{year_to:04d}-12-31" if year_to else ""
+        if status == "upcoming":
+            start = max(start, (today + timedelta(days=1)).isoformat())
+            if sort == "newest":
+                params["sort_by"] = date_key + ".asc"
+        elif status != "all" or sort == "newest":
+            end = min(end or "9999-12-31", today.isoformat())
+        if start and end and start > end:
+            return {"items": [], "page": page, "total_pages": 0,
+                    "updated": options["updated"], "stale": options["stale"]}
+        if start:
+            params[date_key + ".gte"] = start
+        if end:
+            params[date_key + ".lte"] = end
+        if status in {"airing", "ended"}:
+            params["with_status"] = 0 if status == "airing" else 3
         if country:
             params["with_origin_country"] = country
         if original_language:
@@ -462,6 +488,8 @@ class TMDB:
         result.update(
             {
                 "overview": overview,
+                "premiered": text(raw.get("release_date" if media_type == "movie" else "first_air_date")),
+                "imdb_id": text(raw.get("imdb_id")),
                 "genres": [text(g.get("name")) for g in raw.get("genres", [])],
                 "runtime": raw.get("runtime") or None,
                 "creators": list(dict.fromkeys(n for n in crew if n)),
@@ -497,6 +525,27 @@ class TMDB:
             }
         )
         return result
+
+    async def season(self, series_id, number, language="zh-CN"):
+        if (type(series_id) is not int or series_id <= 0 or type(number) is not int
+                or not 0 <= number <= 1000 or language not in {"zh-CN", "en-US"}):
+            raise Problem("剧集或季号无效", 422)
+        reply = await self.fetch(f"/tv/{series_id}/season/{number}", {"language": language}, ttl=3600)
+        raw = reply["data"]
+        if (raw.get("season_number") != number or not isinstance(raw.get("episodes"), list)
+                or type(raw.get("id")) is not int or raw["id"] <= 0):
+            raise Problem("TMDB 返回的季资料不匹配", 502)
+        episodes = {}
+        for row in raw["episodes"]:
+            if not isinstance(row, dict) or row.get("season_number") != number or row.get("show_id", series_id) != series_id:
+                continue
+            ep = row.get("episode_number")
+            if type(ep) is not int or ep <= 0 or type(row.get("id")) is not int or row["id"] <= 0:
+                continue
+            if ep in episodes:
+                raise Problem("TMDB 分集编号重复", 502)
+            episodes[ep] = row
+        return {**raw, "episodes": episodes, "stale": reply["stale"]}
 
     def read_image(self, file):
         if file.exists():

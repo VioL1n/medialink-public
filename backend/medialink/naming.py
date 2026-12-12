@@ -5,6 +5,8 @@ import re
 import unicodedata
 from pathlib import PurePosixPath
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from .core import Problem
 from .curation import PROMOTIONAL_NOTE, ROLE_LABELS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, classify, kind_of
 
@@ -28,6 +30,15 @@ LANGUAGE_TAGS = {"chs", "cht", "sc", "tc", "gb", "big5", "zh", "zh-cn", "zh-tw",
                  "zho", "eng", "en", "jpn", "ja", "jp", "kor", "ko", "简体", "繁体", "简中", "繁中", "简繁", "简日", "繁日",
                  "简英", "繁英", "中英", "双语", "中文", "简体中文", "繁体中文", "forced", "sdh", "default"}
 NOT_EPISODE = {480, 576, 720, 1080, 2160, 4320}
+
+
+class NamingFileCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=24, max_length=24)
+    resolution: str | None = Field(default=None, max_length=16)
+    season_number: int | None = Field(default=None, ge=0, le=1000)
+    episode_number: int | None = Field(default=None, ge=1, le=9999)
+    included: bool | None = None
 
 
 def normalize_resolution(value):
@@ -156,6 +167,14 @@ def tmdb_seasons(media):
     return {int(number): count for number, count in seasons.items() if str(number).isdecimal()}
 
 
+def matching_season(naming):
+    selected = naming.get("season_number")
+    if selected is not None:
+        return selected
+    regular = [n for n in tmdb_seasons(naming.get("media") or {}) or {} if n > 0]
+    return regular[0] if len(regular) == 1 else None
+
+
 def check_episode(seasons, season, episode, explicit):
     """Validate against TMDB episode counts, mapping absolute numbering; return (episode, note, error)."""
     if not seasons or season is None or episode is None:
@@ -205,7 +224,7 @@ def excluded_entry(f, role, reason):
 
 def subtitle_videos(path, videos, media, naming):
     if media.get("type") == "movie":
-        return videos if len(videos) == 1 else []
+        return videos if len(videos) == 1 and not naming.get("require_matching_sidecars") else []
     season, episode, _, merged = episode_info(path, naming.get("season_number"))
     if merged or episode is None:
         return []
@@ -309,6 +328,21 @@ def build_plan(naming):
                 episode, note, error = check_episode(seasons, season, episode, bool(EXPLICIT_EPISODE.search(p.stem)))
                 if note:
                     basis += " + " + note
+            match = naming.get("episode_matches", {}).get(identifier)
+            if match and not manual and not merged and library and not global_error:
+                source = episode_info(f["path"])
+                s, e = match["season"], match["episode"]
+                if (source[2] is None and list(source[:2]) == match["source"] and s == matching_season(naming)
+                        and seasons and 0 < e <= (seasons.get(s) or 0)):
+                    season, episode = source[:2] if match["keep"] else (s, e)
+                    error = None
+                    item.update(tmdb_season=s, tmdb_episode=e, tmdb_episode_id=match["id"])
+                    basis = f"TMDB 分集标题匹配 S{s:02d}E{e:02d}"
+                    if match["keep"]:
+                        basis += "，沿用订阅已确认的分季编号"
+                    if match["review"]:
+                        basis = f"大模型建议对应 TMDB S{s:02d}E{e:02d}，需确认"
+                        item.update(match_review=True, llm_reason=match.get("reason", ""))
             item.update(season_number=season, episode_number=episode, basis=basis, error=global_error or error)
             stem = f"{title} S{season:02d}E{episode:02d}" if season is not None and episode is not None else ""
         if not item["error"]:
@@ -472,7 +506,7 @@ def bind_confirmed_preview(naming):
     approved = len(mappings) == 1
     if approved:
         paths, targets, destinations = mappings[0]
-        for field in ("overrides", "suggestions", "inclusions"):
+        for field in ("overrides", "suggestions", "inclusions", "episode_matches"):
             old = naming.get(field, {})
             naming[field] = {file_id(destination): old[file_id(source)] for source, destination in paths.items()
                              if file_id(source) in old}
@@ -484,7 +518,7 @@ def bind_confirmed_preview(naming):
                                          if item.get("destination")})
     else:
         # Stale IDs must not accidentally attach suggestions to a changed file set.
-        naming.update(overrides={}, suggestions={}, inclusions={})
+        naming.update(overrides={}, suggestions={}, inclusions={}, episode_matches={})
         naming = build_plan(naming)
     if approved:
         naming.update(review_required=False, confirmed_revision=naming.get("revision", 0))

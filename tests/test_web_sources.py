@@ -265,6 +265,7 @@ def test_new_sources_api_channel_modes_and_search_task_submission(web_store,fail
     vault = MemoryVault()
     app = create_app(web_store,vault,start_workers=False)
     resource = Knaben.parse({"hits":[knaben_hit()]})
+    app.state.torbt.search = AsyncMock(return_value=[])
     app.state.knaben.search = AsyncMock(return_value=resource)
     app.state.limetorrents.search = AsyncMock(return_value=resource)
     app.state.nyaa.search = AsyncMock(side_effect=failure)
@@ -274,7 +275,7 @@ def test_new_sources_api_channel_modes_and_search_task_submission(web_store,fail
     with TestClient(app) as client:
         assert client.get('/api/v1/sources').status_code == 401
         authenticate(client)
-        assert [s['id'] for s in client.get('/api/v1/sources').json()] == ['knaben','limetorrents','nyaa','telegram']
+        assert [s['id'] for s in client.get('/api/v1/sources').json()] == ['torbt','knaben','limetorrents','nyaa','telegram']
         channel = client.post('/api/v1/channels',json={'peer':'@Sample'}).json()
         assert channel['mode'] == 'public_web'
         assert client.post('/api/v1/channels',json={'peer':'sample','mode':'wrong'}).status_code == 422

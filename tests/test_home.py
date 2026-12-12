@@ -5,13 +5,14 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 from medialink.app import create_app
-from medialink.core import SEARCH_SOURCE_IDS, Problem, Store
-from medialink.home import LOCAL_KEY, LOCAL_MESSAGE, LOCAL_TIMEOUT_MESSAGE, HomeFeed, base_title, match_tmdb
+from medialink.core import Problem, Store
+from medialink.home import LOCAL_KEY, LOCAL_MESSAGE, RESOURCE_INDEX_KEY, HomeFeed, base_title, match_tmdb
 from test_medialink import MemoryVault, authenticate
 
 
 def media(type_, id_, title, year=None, **extra):
     return {"type": type_, "id": id_, "title": title, "year": year, **extra}
+
 
 def test_match_tmdb_titles_types_seasons_and_years():
     movie = {"kind": "movie", "title": "魔法情缘", "year": 2026}
@@ -42,112 +43,221 @@ def test_match_tmdb_titles_types_seasons_and_years():
                                {**media("tv", 15, "Keroro", None), "original_title": "ケロロ軍曹"}])["id"] == 15
 
 
-def snapshot():
-    found = {"id": "movie:42", "kind": "movie", "title": "示例影片", "media": {"type": "movie", "id": 42},
-             "counts": {"magnet": 2, "cloud": 1, "online": 0}, "status": None}
-    return {"origin": "local", "featured": [found], "sections": [
-        {"key": "movie", "title": "最近更新的电影", "items": [found]}], "errors": []}
-
-
 @pytest.fixture
 def feed(tmp_path):
-    local = AsyncMock()
-    local.home.side_effect = snapshot
-    return HomeFeed(Store(tmp_path / "state.db"), local)
+    return HomeFeed(Store(tmp_path / "state.db"), AsyncMock())
 
 
-async def test_refresh_reuses_cache_and_preserves_linked_titles(feed):
-    empty = await feed.feed()
-    assert empty["source"] == "local" and empty["status"] == "ready" and empty["message"] == LOCAL_MESSAGE
-    assert empty["updated"] is None and empty["sections"] == []
+async def test_failed_refresh_keeps_stale_cache_and_backs_off(feed):
+    feed.local.home.return_value = local_sample()
     await feed.refresh()
-    result = await feed.feed()
-    assert result["featured"][0]["media"] == {"type": "movie", "id": 42}
-    assert result["updated"] and not result["stale"] and not result["refreshing"]
-    await feed.refresh()
-    assert feed.local.home.await_count == 1
-    await feed.refresh(force=True)
-    assert feed.local.home.await_count == 2
-    assert feed.store.cached_metadata(LOCAL_KEY)["data"]["origin"] == "local"
-
-
-async def test_failed_refresh_preserves_stale_results_and_recovers(feed):
-    await feed.refresh()
-    feed.local.home.side_effect = Problem("来源暂时不可用", 502)
+    feed.local.home.side_effect = Problem("本地资源超时", 502)
     with pytest.raises(Problem):
         await feed.refresh(force=True)
     result = await feed.feed()
-    assert result["stale"] and result["error"] == "来源暂时不可用" and result["sections"][0]["items"]
+    assert result["stale"] and result["error"] == "本地资源超时" and result["sections"][0]["items"]
     assert feed.retry_at > time.time()
-    feed.local.home.side_effect = snapshot
-    await feed.refresh(force=True)
-    assert not (await feed.feed())["stale"] and feed.error is None and feed.retry_at == 0
-
-
-async def test_timeout_preserves_cache_and_reports_retry(feed):
-    await feed.refresh()
-    feed.local.home.side_effect = TimeoutError
-    with pytest.raises(Problem, match=LOCAL_TIMEOUT_MESSAGE):
-        await feed.refresh(force=True)
-    assert (await feed.feed())["stale"] and feed.retry_at > time.time()
-
-
-async def test_partial_source_warnings_survive_the_cache(feed):
-    data = snapshot()
-    data["errors"] = ["某个来源暂时不可用"]
+    await feed.refresh(scheduled=True)
+    assert feed.local.home.await_count == 2
     feed.local.home.side_effect = None
-    feed.local.home.return_value = data
+    await feed.refresh(force=True)
+    assert feed.retry_at == 0 and not (await feed.feed())["error"]
+
+
+async def test_local_source_keeps_its_own_cache(feed):
+    local = {"featured": [], "sections": [{"key": "tv", "title": "最近更新的剧集", "items": [
+        {"id": "tv/1", "kind": "tv", "title": "嫁金钗", "counts": {"magnet": 0, "cloud": 3, "online": 0},
+         "media": {"type": "tv", "id": 1}}]}], "errors": ["YTS 暂时无法访问或请求超时，请检查代理"], "origin": "local"}
+    feed.local.home = AsyncMock(side_effect=lambda: local)
     await feed.refresh()
     result = await feed.feed()
-    assert result["warnings"] == data["errors"] and not result["stale"]
+    assert result["source"] == "local" and result["status"] == "ready" and result["message"] == LOCAL_MESSAGE
+    assert result["sections"][0]["items"][0]["title"] == "嫁金钗" and result["warnings"] == local["errors"]
+    assert (await asyncio.to_thread(feed.store.cached_metadata, LOCAL_KEY))["data"]["origin"] == "local"
+    feed.local.home = AsyncMock(side_effect=TimeoutError)
+    with pytest.raises(Problem) as caught:
+        await feed.refresh(force=True)
+    assert caught.value.message.startswith("首页资源整理超时") and (await feed.feed())["stale"]
 
 
-async def test_scheduled_refresh_obeys_retry_backoff(feed, monkeypatch):
-    async def stop(_):
-        feed.stopped = True
-
-    monkeypatch.setattr(asyncio, "sleep", stop)
-    feed.retry_at = time.time() + 60
-    await feed.run()
-    feed.local.home.assert_not_awaited()
-    feed.stopped, feed.retry_at = False, 0
-    await feed.run()
-    feed.local.home.assert_awaited_once()
-
-
-def test_old_settings_ignore_unsupported_keys_and_sources_without_deleting_data(tmp_path):
-    store = Store(tmp_path / "state.db")
-    store.configure({"retired_url": "https://retired.example", "home_source": "retired", "proxy": "", "115_account_verified": "test-account",
-                     "enabled_search_sources": ["retired", "nyaa", "telegram", "nyaa"]})
-    settings = store.settings()
-    assert "retired_url" not in settings and "home_source" not in settings
-    assert settings["enabled_search_sources"] == ["nyaa", "telegram"]
-    assert settings["115_account_verified"] == "test-account"
-    with store.connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM settings WHERE key='retired_url'").fetchone()[0] == 1
-    app = create_app(store, MemoryVault(), start_workers=False)
-    with TestClient(app) as client:
-        authenticate(client)
-        assert client.patch('/api/v1/settings', json={"yts_url": "https://yts.example"}).status_code == 200
-        assert client.patch('/api/v1/settings', json={"115_account_verified": "other-account"}).status_code == 422
-        assert client.post('/api/v1/search', json={"query": "test", "sources": ["retired"]}).status_code == 422
-
-
-def test_home_api_requires_authentication_and_keeps_the_independent_feed(tmp_path):
+def test_home_api_defaults_to_local_and_invalidates_on_url_change(tmp_path):
     store = Store(tmp_path / "state.db")
     app = create_app(store, MemoryVault(), start_workers=False)
-    app.state.home.local.home = AsyncMock(side_effect=snapshot)
+    app.state.home.douban = None
+    app.state.home.local.home = AsyncMock(return_value={"featured": [], "sections": [], "errors": [],
+                                                        "origin": "local"})
     with TestClient(app) as client:
-        assert client.get('/api/v1/home').status_code == 401
         authenticate(client)
-        assert [source['id'] for source in client.get('/api/v1/sources').json()] == list(SEARCH_SOURCE_IDS)
-        assert client.get('/api/v1/home').json()["source"] == "local"
-        assert client.post('/api/v1/home/refresh', headers={"Origin": "https://evil.example"}).status_code == 403
-        refreshed = client.post('/api/v1/home/refresh').json()
-        assert refreshed["updated"] and refreshed["featured"][0]["media"]["id"] == 42
-        assert not refreshed["stale"]
-        assert client.patch('/api/v1/settings', json={"home_source": "other"}).status_code == 422
+        local = client.get('/api/v1/home').json()
+        assert local["source"] == "local" and local["status"] == "ready" and local["sections"] == []
+        assert client.post('/api/v1/home/refresh').json()["updated"]
         assert client.patch('/api/v1/settings', json={"yts_url": "ftp://yts.example"}).status_code == 422
         app.state.home.error = "旧错误"
         saved = client.patch('/api/v1/settings', json={"eztv_url": "https://eztv.example"})
-        assert saved.status_code == 200 and app.state.home.error is None
+        assert saved.status_code == 200 and saved.json()["eztv_url"] == "https://eztv.example"
+        assert app.state.home.error is None
+        assert client.get('/api/v1/home').json()["pending"]
+
+
+def test_home_api_requires_login_and_preserves_origin_protection(tmp_path):
+    store = Store(tmp_path / "state.db")
+    app = create_app(store, MemoryVault(), start_workers=False)
+    app.state.home.douban = None
+    app.state.home.local.home = AsyncMock(side_effect=local_sample)
+    with TestClient(app) as client:
+        assert client.get('/api/v1/home').status_code == 401
+        authenticate(client)
+        empty = client.get('/api/v1/home').json()
+        assert empty["status"] == "ready" and empty["pending"]
+        assert empty["featured"] == [] and empty["sections"] == [] and empty["updated"] is None
+        assert client.post('/api/v1/home/refresh', headers={"Origin": "https://evil.example"}).status_code == 403
+        refreshed = client.post('/api/v1/home/refresh').json()
+        assert len(refreshed["featured"]) == 3 and refreshed["updated"] and not refreshed["stale"]
+
+
+def test_ambiguous_identity_keeps_title_search():
+    item = {"title": "同名", "year": 2026, "kind": "movie"}
+    candidates = [media("movie", i, "同名", 2026) for i in (1, 2)]
+    assert match_tmdb(item, candidates) is None
+    assert match_tmdb(item, candidates[::-1]) is None
+
+
+def local_sample():
+    items = [{"id": f"movie/{i}", "media": {"type": "movie", "id": i},
+              "kind": "movie", "title": "魔法情缘" if i == 42 else f"本地电影{i}",
+              "year": 2026, "counts": {"magnet": 4, "cloud": 0, "online": 0},
+              "origins": ["yts"], "ratings": {"tmdb": 7.8}, "qualities": ["4K"]}
+             for i in range(42, 57)]
+    return {"origin": "local", "featured": items[:3],
+            "sections": [{"key": "movie", "title": "最近更新的电影", "items": items}],
+            "resource_index": {"movie/42": [{"source": "yts", "hash": "a"*40}]}}
+
+
+async def test_home_paginates_and_stores_private_index_separately(feed):
+    page = local_sample()
+    page["sections"][0]["items"].extend([
+        {"id": "movie/1", "counts": {"magnet": 1}, "status": "预告"},
+        {"id": "movie/2", "counts": {"magnet": 0, "cloud": 0}},
+    ])
+    feed.local.home.return_value = page
+    await feed.refresh()
+    result = await feed.feed()
+    assert set(result["source_updates"]) == {"local"}
+    assert not result["pending"] and not result["warnings"]
+    assert [item["id"] for item in result["featured"]] == ["movie/42", "movie/43", "movie/44"]
+    movies = result["sections"][0]
+    assert len(movies["items"]) == 12 and len(movies["more_items"]) == 3
+    assert movies["items"] + movies["more_items"] == local_sample()["sections"][0]["items"]
+    assert "a"*40 not in str(result) and "resource_index" not in str(result)
+    public = feed.store.cached_metadata(LOCAL_KEY)
+    private = feed.store.cached_metadata(RESOURCE_INDEX_KEY)
+    assert public["updated"] == private["updated"] and "resource_index" not in public["data"]
+    assert private["data"] == local_sample()["resource_index"]
+    await feed.refresh()
+    feed.local.home.assert_awaited_once()
+
+
+async def test_partial_failures_backoff_and_recovery(feed):
+    feed.douban = AsyncMock()
+    feed.local.home.return_value = local_sample()
+    feed.douban.home.side_effect = TimeoutError
+    await feed.refresh()
+    result = await feed.feed()
+    assert result["sections"] and not result["error"] and "豆瓣榜单更新失败" in result["warnings"][0]
+    assert feed.retry_at > time.time()
+    feed.douban.home.side_effect = None
+    feed.douban.home.return_value = {"sections": []}
+    await feed.refresh()
+    assert not (await feed.feed())["warnings"] and feed.retry_at == 0
+    feed.local.home.side_effect = Problem("本地资源超时", 502)
+    await feed.refresh(force=True)
+    result = await feed.feed()
+    assert result["stale"] and "保留上次内容" in result["warnings"][0]
+    feed.douban.home.side_effect = Problem("榜单超时", 502)
+    with pytest.raises(Problem, match="榜单超时；本地资源超时"):
+        await feed.refresh(force=True)
+    assert (await feed.feed())["stale"]
+
+
+async def test_manual_refresh_shares_running_build_and_ignores_invalidated_result(feed):
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def slow():
+        started.set()
+        await finish.wait()
+        return local_sample()
+
+    feed.local.home.side_effect = slow
+    first = asyncio.create_task(feed.refresh())
+    await started.wait()
+    second = asyncio.create_task(feed.refresh(force=True))
+    await asyncio.sleep(0)
+    assert (await feed.feed())["refreshing"]
+    feed.invalidate("local")
+    finish.set()
+    await asyncio.gather(first, second)
+    assert feed.local.home.await_count == 1 and (await feed.feed())["updated"] is None
+    await feed.refresh()
+    assert (await feed.feed())["updated"]
+
+
+def test_cache_budgets_preserve_home_and_links_and_prefer_unexpired_data(tmp_path):
+    store = Store(tmp_path / "test.db")
+    store.cache_metadata(LOCAL_KEY, {}, 1)
+    store.cache_metadata("home:resource_index", {}, 1)
+    store.cache_metadata("tmdb:/find/tt123456", {}, 3600)
+    store.cache_metadata_batch({f"tmdb:/movie/{i}": {} for i in range(1000)}, 3600)
+    store.cache_metadata("tmdb:/search/expired", {}, -1)
+    assert store.cached_metadata("tmdb:/search/expired") is None
+    assert store.cached_metadata(LOCAL_KEY) and store.cached_metadata("home:resource_index")
+    assert store.cached_metadata("tmdb:/find/tt123456") and store.cached_metadata("tmdb:/movie/0")
+    now = time.time()
+    row = {"source": "yts", "hash": "b"*40, "item": "imdb:tt0123456", "published": now, "rating": None}
+    store.record_releases([row, {**row, "rating": 7.5}, row], now-1)
+    assert store.recent_releases(now-1) == [{**row, "rating": 7.5}]
+
+
+async def test_invalidate_wakes_scheduler_and_refreshes_cached_titles(feed, monkeypatch):
+    monkeypatch.setattr("medialink.home.TICK_SECONDS", 3600)
+    feed.local.home.return_value = local_sample()
+    refreshed = asyncio.Event()
+    refresh = feed.refresh
+
+    async def observe(**kwargs):
+        await refresh(**kwargs)
+        refreshed.set()
+
+    monkeypatch.setattr(feed, "refresh", observe)
+    worker = asyncio.create_task(feed.run())
+    try:
+        await asyncio.wait_for(refreshed.wait(), 2)
+        assert not (await feed.feed())["pending"]
+        refreshed.clear()
+        feed.invalidate()
+        initial = await feed.feed()
+        assert initial["source_updates"].keys() == {"local"}
+        await asyncio.wait_for(refreshed.wait(), 2)
+        result = await feed.feed()
+        assert not result["pending"] and result["source_updates"].keys() == {"local"}
+        assert feed.local.home.await_count == 2
+    finally:
+        feed.stopped = True
+        feed.wakeup.set()
+        await asyncio.wait_for(worker, 2)
+
+
+async def test_pending_skips_retries_in_backoff_for_other_sources(feed):
+    feed.local.home.return_value = {"origin": "local", "featured": [], "sections": []}
+    feed.douban = AsyncMock()
+    feed.douban.home.side_effect = TimeoutError
+    assert (await feed.feed())["pending"]
+    await feed.refresh(scheduled=True)
+    retry = feed.retry_at
+    assert retry > time.time() and not (await feed.feed())["pending"]
+    feed.invalidate("local")
+    assert (await feed.feed())["pending"]
+    await feed.refresh(scheduled=True)
+    feed.douban.home.assert_awaited_once()
+    assert feed.local.home.await_count == 2
+    result = await feed.feed()
+    assert not result["pending"] and result["warnings"] and feed.retry_at == retry

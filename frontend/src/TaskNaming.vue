@@ -14,7 +14,7 @@ const dirty=computed(()=>JSON.stringify({media:media.value,quality:quality.value
 watch(dirty,value=>emit('dirty',value),{immediate:true})
 const endpoint=computed(()=>props.preview?'/naming/previews/'+props.taskId:'/tasks/'+props.taskId+'/naming')
 const analyzing=computed(()=>props.naming.llm?.status==='running')
-const canAnalyze=computed(()=>props.llmEnabled&&videos.value.some(f=>f.missing_fields?.length||(props.naming.llm?.status==='completed'&&f.basis?.includes('大模型'))))
+const canAnalyze=computed(()=>props.llmEnabled&&videos.value.some(f=>f.missing_fields?.length||f.error?.includes('所选季数存在冲突')||(props.naming.llm?.status==='completed'&&f.basis?.includes('大模型'))))
 function reset(n=props.naming){const v=values(n);media.value=v.media;mediaTitle.value=n.media?.title||'';quality.value=v.quality;corrections.value=v.corrections;baseline.value=JSON.stringify(v)}
 watch(()=>props.taskId,()=>reset(),{immediate:true})
 watch(()=>props.naming,(n,previous)=>{

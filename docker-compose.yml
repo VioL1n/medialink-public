@@ -2,7 +2,8 @@ name: medialink
 
 services:
   openlist:
-    image: medialink-openlist:local
+    image: "${COMPOSE_PROJECT_NAME:-medialink}-openlist:local"
+    pull_policy: build
     build:
       context: .
       target: openlist
@@ -21,8 +22,9 @@ services:
       - strm-data:/opt/openlist/strm
 
   emby:
-    image: ${EMBY_IMAGE:-emby/embyserver:latest}
-    init: true
+    image: ${EMBY_IMAGE:-emby/embyserver@sha256:b5c1a00316672f54d91fbc96b8e5376d6a06590ddf728fcb7dd59976bbf8bab5}
+    # Emby's s6-overlay must run as PID 1, even on engines with init enabled.
+    init: false
     restart: unless-stopped
     depends_on:
       openlist:
@@ -39,7 +41,8 @@ services:
       - strm-data:/mnt/strm:ro
 
   medialink:
-    image: medialink:local
+    image: "${COMPOSE_PROJECT_NAME:-medialink}:local"
+    pull_policy: build
     build:
       context: .
       target: medialink
@@ -60,7 +63,7 @@ services:
       MEDIALINK_VAULT_BACKEND: file
       MEDIALINK_VAULT_DIR: /data/vault
       MEDIALINK_SETUP_MODE: cli
-      MEDIALINK_ENABLED_SEARCH_SOURCES: knaben,limetorrents,nyaa,telegram
+      MEDIALINK_ENABLED_SEARCH_SOURCES: torbt,knaben,limetorrents,nyaa,telegram
       MEDIALINK_OPENLIST_URL: http://openlist:5244
       MEDIALINK_OPENLIST_DB: /openlist-data/data.db
       MEDIALINK_EMBY_URL: http://emby:8096
@@ -73,7 +76,7 @@ services:
     volumes:
       - medialink-data:/data
       - openlist-data:/openlist-data:ro
-      - strm-data:/strm:ro
+      - strm-data:/strm
     ulimits:
       nofile:
         soft: 8192
