@@ -2,23 +2,36 @@
 
 在一个网页里浏览豆瓣榜单、搜索影视资源，把选中的影片整理到自己的 115 网盘，再用 Emby 播放。支持磁力链接、115 分享和本地种子文件，也可以按字幕组追番。
 
-**[下载最新版 ZIP](https://github.com/VioL1n/medialink-public/archive/refs/heads/main.zip)** · [已有 OpenList 和 Emby](docs/DOCKER.md#已有-openlist-和-emby) · [Mac 原生安装](docs/DEPLOYMENT.md) · [使用手册](docs/USAGE.md)
+**[下载最新版 ZIP](https://github.com/VioL1n/medialink-public/archive/refs/heads/main.zip)** · [Docker Hub](https://hub.docker.com/r/viol1n/medialink) · [已有 OpenList 和 Emby](docs/DOCKER.md#已有-openlist-和-emby) · [Mac 原生安装](docs/DEPLOYMENT.md) · [使用手册](docs/USAGE.md)
 
 ## 第一次安装
 
-推荐用 Docker 一次启动三个应用。**想先体验？** 完成下面三步就能登录、浏览和搜索。等你想把影片存进媒体库，再连接自己的 115 账号。搜索无需开通 AI 服务。
+默认从 Docker Hub 拉取 `viol1n/medialink:latest`、OpenList 和 Emby，支持 Linux AMD64 和 ARM64。**熟悉终端可以直接复制下方命令，也可以下载 ZIP 双击启动。** 两种方式都无需编译。等你想把影片存进媒体库，再连接自己的 115 账号。搜索无需开通 AI 服务。
 
-> 已经在用 OpenList 和 Emby？请先看[只安装 MediaLink](docs/DOCKER.md#已有-openlist-和-emby)，跳过下面的双击启动步骤。已有 MediaLink 的用户请先看[更新与备份](docs/DOCKER.md#8-停止更新和备份)。
+> 已经在用 OpenList 和 Emby？请先看[只安装 MediaLink](docs/DOCKER.md#已有-openlist-和-emby)，跳过下面的三应用安装步骤。已有 MediaLink 的用户请先看[更新与备份](docs/DOCKER.md#8-停止更新和备份)。
+
+### 只下载一份 Compose 文件
+
+已安装 Docker 和 Compose 的用户可以在 Mac、Linux 或 NAS 终端执行以下命令。它会新建安装目录，下载[三应用配置](https://raw.githubusercontent.com/VioL1n/medialink-public/main/docker-compose.yml)，启动服务并提示设置密码。已在使用同名项目时请先看[更新与备份](docs/DOCKER.md#8-停止更新和备份)。
+
+```sh
+mkdir medialink && cd medialink &&
+curl -fsSL https://raw.githubusercontent.com/VioL1n/medialink-public/main/docker-compose.yml -o docker-compose.yml &&
+docker compose up -d --wait &&
+docker compose exec medialink python -m medialink.cli init-password --if-unset
+```
+
+输入两次 8–200 个字符的密码，输入时不显示字符。完成后打开 **[MediaLink](http://127.0.0.1:8766)**。默认仅限部署电脑访问，NAS 用户请看[端口转发](docs/DOCKER.md#三应用版端口)。成功后跳到下方的“第三步”，无需再下载 ZIP。
 
 ### 第一步　安装 Docker，解压项目
 
 1. Windows 和 Mac 用户先[安装 Docker Desktop](https://docs.docker.com/get-started/get-docker/)，打开应用，等它启动完成。Windows 请选择 Linux 容器。Linux 或 NAS 需要装好 Docker 和 Docker Compose。
 2. [点击下载 ZIP](https://github.com/VioL1n/medialink-public/archive/refs/heads/main.zip)，也可以在本页上方点绿色的 **Code → Download ZIP**。
-3. **完整解压**，打开能同时看到 `docker-compose.yml` 和 `start.sh` 的文件夹。请保留整个文件夹，首次启动要用里面的源码构建应用。默认配置无须修改。
+3. **完整解压**，打开能同时看到 `docker-compose.yml` 和 `start.sh` 的文件夹。请保留整个文件夹，方便以后双击脚本和管理服务。默认配置无须修改。
 
 ### 第二步　启动并设置密码
 
-按自己的系统选一行操作。第一次运行会联网下载镜像和依赖，请保持窗口打开。
+按自己的系统选一行操作。第一次运行会从 Docker Hub 下载镜像，请保持窗口打开。
 
 | 系统 | 怎么启动 |
 | --- | --- |
@@ -66,7 +79,7 @@ docker compose exec medialink python -m medialink.cli init-password
 <details>
 <summary><strong>启动失败或网页打不开，先查哪里？</strong></summary>
 
-确认 Docker 已启动，在安装目录运行 `docker compose ps -a`。正常时三个应用都在运行，MediaLink 显示 `healthy`。端口被占用时，复制 `.env.example` 为 `.env`，把被占用的端口改成空闲端口，重新运行启动脚本。例如将 `MEDIALINK_PORT` 改为 `18766` 后，打开 <http://127.0.0.1:18766>。
+确认 Docker 已启动，在安装目录运行 `docker compose ps -a`。正常时三个应用都在运行，MediaLink 显示 `healthy`。`openlist-init` 完成后显示 `Exited (0)` 属于正常情况。仅下载了单个配置文件时，可以自行新建 `.env`。使用 ZIP 时，可复制 `.env.example` 为 `.env`。端口被占用时，把被占用的端口改成空闲端口，重新运行启动脚本。例如将 `MEDIALINK_PORT` 改为 `18766` 后，打开 <http://127.0.0.1:18766>。
 
 下载失败、权限不足或其他错误见[排查表](docs/DOCKER.md#9-常见问题)。需要反馈时请遮挡密码、Cookie、API Key 和带签名的链接，尤其不要公开 OpenList 的完整启动日志。
 
@@ -90,7 +103,7 @@ docker compose exec medialink python -m medialink.cli init-password
 | 恢复已停止的服务 | `docker compose start` |
 | 查看运行状态 | `docker compose ps` |
 
-更新前请先[备份数据卷](docs/DOCKER.md#8-停止更新和备份)。把新版 ZIP 解压到新文件夹，复制旧目录中自己创建的 `.env`，保持项目名和端口一致，再运行启动脚本。同名项目会复用原数据。**不要执行 `docker compose down -v`，它会删除项目的数据卷。**
+更新前请先[备份数据卷](docs/DOCKER.md#8-停止更新和备份)。仅更新镜像时，在安装目录运行 `docker compose pull medialink && docker compose up -d --wait`。如果使用了旧版源码构建配置，请先换成新版 Compose 文件。ZIP 用户可把新版解压到新文件夹，复制旧目录中自己创建的 `.env`，保持项目名和端口一致，再运行启动脚本。同名项目会复用原数据。**不要执行 `docker compose down -v`，它会删除项目的数据卷。**
 
 </details>
 

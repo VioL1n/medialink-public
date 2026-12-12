@@ -34,8 +34,8 @@ if ! compose up --help | grep -q -- '--wait-timeout'; then
     exit 1
 fi
 
-echo '正在构建并启动，首次使用需要联网下载镜像和依赖。'
-if ! compose up -d --build --wait --wait-timeout 180; then
+echo '正在从镜像仓库拉取并启动服务，首次使用需要联网。'
+if ! compose up -d --wait --wait-timeout 180; then
     echo "启动未完成。请检查上方错误、端口占用和 docker compose $options ps -a，修复后可重新运行。" >&2
     exit 1
 fi

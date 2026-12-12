@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXED = (
-    "docker-compose.yml", "docker-compose.existing.yml", ".env.example", ".env.existing.example",
+    "docker-compose.yml", "docker-compose.existing.yml", "docker-compose.build.yml", ".env.example", ".env.existing.example",
     "Dockerfile", ".dockerignore", "pyproject.toml", "uv.lock", "backend/medialink/deployment.py",
     "frontend/package.json", "frontend/package-lock.json", "frontend/index.html", "frontend/tsconfig.json",
     "frontend/vite.config.ts", "start.sh", "start.command", "start.cmd", "docs/DOCKER.md",

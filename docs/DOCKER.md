@@ -1,8 +1,21 @@
 # Docker 部署：MediaLink + OpenList + Emby
 
-本方案用仓库根目录的 [docker-compose.yml](../docker-compose.yml) 启动 **三个应用**。OpenList 自带 Strm 驱动，不需要另加 STRM 应用。Compose 负责构建、网络与持久化；115 授权、挂载、媒体库和 API Key 仍需首次手动配置。
+本方案用仓库根目录的 [docker-compose.yml](../docker-compose.yml) 启动 **三个应用**。OpenList 自带 Strm 驱动，不需要另加 STRM 应用。Compose 默认从 [Docker Hub](https://hub.docker.com/r/viol1n/medialink) 拉取已构建的镜像，管理网络与持久化。115 授权、挂载、媒体库和 API Key 仍需首次手动配置。
 
 ## 快速开始
+
+**已有 OpenList 和 Emby 时，直接看[独立部署](#已有-openlist-和-emby)。** 新装三个应用只需一份配置文件。默认项目名为 `medialink`，已有同名安装时会复用原数据卷。初次安装请在未部署过此项目的环境执行。
+
+```sh
+mkdir medialink && cd medialink &&
+curl -fsSL https://raw.githubusercontent.com/VioL1n/medialink-public/main/docker-compose.yml -o docker-compose.yml &&
+docker compose up -d --wait &&
+docker compose exec medialink python -m medialink.cli init-password --if-unset
+```
+
+按提示输入两次访问密码，打开 <http://127.0.0.1:8766>。需要 NAS 访问时请看[端口转发](#三应用版端口)。登录后可直接从[第 5 节](#5-配置-openlist115-与-strm)配置入库。
+
+### 用 ZIP 里的启动脚本
 
 安装并启动 Docker 后，[下载最新版 ZIP](https://github.com/VioL1n/medialink-public/archive/refs/heads/main.zip) 并完整解压。若已拿到 `MediaLink-Compose.zip`，直接解压即可。进入含有 `docker-compose.yml` 和 `start.sh` 的目录。新装一整套用下列命令。已有 OpenList 和 Emby 请直接看 [独立部署](#已有-openlist-和-emby)。
 
@@ -12,7 +25,7 @@ sh start.sh
 
 Mac 也可双击 `start.command`。Windows 使用 Docker Desktop 的 Linux 容器模式，双击 `start.cmd` 或在 PowerShell 中运行 `.\start.cmd`。
 
-脚本会检查 Compose 配置，构建并启动容器，等 MediaLink 健康后检查网页、未登录接口保护、OpenList 数据库结构、STRM 目录权限和同组服务的公开接口。随后按提示设置 MediaLink 密码，打开终端列出的地址。已有密码会保留。无交互终端时按[第 4 节](#4-初始化-medialink-密码)另行初始化。配置入库请继续[第 5 节](#5-配置-openlist115-与-strm)。
+脚本会检查 Compose 配置，拉取镜像并启动容器，等 MediaLink 健康后检查网页、未登录接口保护、OpenList 数据库结构、STRM 目录权限和同组服务的公开接口。随后按提示设置 MediaLink 密码，打开终端列出的地址。已有密码会保留。无交互终端时按[第 4 节](#4-初始化-medialink-密码)另行初始化。配置入库请继续[第 5 节](#5-配置-openlist115-与-strm)。
 
 **已有同名项目时请先确认数据归属。** 默认 Compose 项目名为 `medialink`，即使换目录也会复用同名容器和卷。若要并行安装另一套，先复制 `.env.example` 为 `.env`，设置不同的 `COMPOSE_PROJECT_NAME` 和三个宿主机端口。升级原部署则保留原项目名。脚本不覆盖现有配置文件。
 
@@ -27,13 +40,13 @@ docker version
 docker compose version
 ```
 
-需要能运行 Linux 容器的 Docker 引擎、BuildKit，以及支持 `docker compose up --wait --wait-timeout` 的 Compose。支持 Linux `amd64` 和 `arm64`，无需宿主机 Python、uv 或 Node.js。安装时需要访问 Docker Hub、GHCR、Debian 软件源、PyPI 和 npm。镜像在本机构建，不能只复制一个 YAML 文件。
+需要能运行 Linux 容器的 Docker 引擎和支持 `docker compose up --wait --wait-timeout` 的 Compose。支持 Linux `amd64` 和 `arm64`。拿到 Compose 文件后，默认安装只需要联网拉取 Docker Hub 镜像，无需安装 Python、uv 或 Node.js。
 
 容器版支持影视发现、资源搜索、Telegram 频道、115 入库、命名及 STRM/Emby 流程。镜像无需桌面环境。
 
 默认不映射 GPU、DLNA/Wake-on-LAN 端口，不使用 host 网络、privileged 或 Docker socket。Emby 硬件转码与外部播放器直链需要另外配置，本教程不把它们算作默认可用能力。
 
-## 2. 获取源码并检查配置
+## 2. 获取文件并检查配置
 
 已解压 ZIP 的用户可以跳过克隆步骤。也可以在[公开仓库](https://github.com/VioL1n/medialink-public)点击 **Code → Download ZIP**，或用 Git 获取源码。
 
@@ -42,11 +55,11 @@ git clone https://github.com/VioL1n/medialink-public.git
 cd medialink-public
 ```
 
-默认参数无需创建 `.env`。需要自定义时，复制 `.env.example` 为 `.env` 后编辑。运行 `docker compose config --quiet` 检查配置。此文件由 Docker Compose 读取，Mac 原生安装不读取它。不要在此文件填写 Cookie、API Key 或密码。
+默认参数无需创建 `.env`。需要自定义时，可在安装目录新建 `.env`，或复制 [.env.example](../.env.example) 为 `.env` 后编辑。默认镜像为 `viol1n/medialink:latest`。要固定本次版本，可填写 `MEDIALINK_IMAGE=viol1n/medialink:sha-eff60c7`。独立版在 `.env.existing` 中设置同一变量。运行 `docker compose config --quiet` 检查配置。此文件由 Docker Compose 读取，Mac 原生安装不读取它。不要在此文件填写 Cookie、API Key 或密码。
 
 ### 已有 OpenList 和 Emby
 
-只启动 [MediaLink 独立版](../docker-compose.existing.yml)，不启动另外两个服务。默认使用单独的项目 `medialink-existing` 和数据卷。先复制 `.env.existing.example` 为 `.env.existing`，替换全部四个示例值。
+只启动 [MediaLink 独立版](../docker-compose.existing.yml)，不启动另外两个服务。默认使用单独的项目 `medialink-existing` 和数据卷。若已下载 ZIP，先复制 `.env.existing.example` 为 `.env.existing`，替换全部四个示例值。只想下载配置时，在新目录里分别保存 [docker-compose.existing.yml](https://raw.githubusercontent.com/VioL1n/medialink-public/main/docker-compose.existing.yml) 和 [.env.existing.example](https://raw.githubusercontent.com/VioL1n/medialink-public/main/.env.existing.example)，再按同样方式填写。
 
 | 参数 | 填写说明 |
 | --- | --- |
@@ -60,7 +73,14 @@ cd medialink-public
 sh start.sh --existing
 ```
 
-Windows 运行 `.\start.cmd --existing`。独立版检查挂载及本机 MediaLink，外部服务连接需在网页中另行检查。若已有 8766 服务，请先修改 `.env.existing` 的 `MEDIALINK_PORT`。首次登录后对照第 5、6 节核对挂载、配置 Emby API Key，保留自己已有的服务地址及路径。
+Windows 运行 `.\start.cmd --existing`。如果只下载了独立版配置文件，请改用以下命令。
+
+```sh
+docker compose --env-file .env.existing -f docker-compose.existing.yml up -d --wait
+docker compose --env-file .env.existing -f docker-compose.existing.yml exec medialink python -m medialink.cli init-password --if-unset
+```
+
+独立版脚本检查挂载及本机 MediaLink，外部服务连接需在网页中另行检查。若已有 8766 服务，请先修改 `.env.existing` 的 `MEDIALINK_PORT`。首次登录后对照第 5、6 节核对挂载、配置 Emby API Key，保留自己已有的服务地址及路径。
 
 独立版的所有管理命令都要指定同一份配置。例如下列命令只查看独立版的状态。
 
@@ -88,16 +108,17 @@ docker compose --env-file .env.existing -f docker-compose.existing.yml ps
 ssh -N -L 8766:127.0.0.1:8766 -L 5244:127.0.0.1:5244 -L 8096:127.0.0.1:8096 user@nas
 ```
 
-## 3. 一条命令构建并启动三个应用
+## 3. 拉取并启动三个应用
 
-已通过一键脚本完成启动和密码设置时跳过第 3、4 节。只使用 Docker Compose 时，在解压目录运行以下命令。
+已完成快速开始的用户可以跳过第 3、4 节。已有配置文件时，在文件所在目录运行以下命令。
 
 ```sh
-docker compose up -d --build
-docker compose ps
+docker compose up -d --wait
+docker compose ps -a
+docker compose exec -T medialink python -m medialink.deployment --stack
 ```
 
-首次会下载依赖，构建前端与 Python 镜像。默认 OpenList 基于官方 `openlistteam/openlist:v4.2.6`，仅在镜像层修正新数据目录的权限。Emby 固定为官方 4.10.3.0 的多架构镜像摘要。容器自带的 s6 需要运行在 PID 1，保留 `init: false`。已有 `.env` 的 `EMBY_IMAGE` 会覆盖默认值，升级时请核对。
+默认使用官方 `openlistteam/openlist:v4.2.6` 的多架构镜像摘要。`openlist-init` 使用同一镜像，初始化空卷后显示 `Exited (0)` 属于正常情况。Emby 固定为官方 4.10.3.0 的多架构镜像摘要。容器自带的 s6 需要运行在 PID 1，保留 `init: false`。已有 `.env` 的 `EMBY_IMAGE` 会覆盖默认值，升级时请核对。
 
 `ps` 应显示三个服务运行，MediaLink 稍后进入 `healthy`。`depends_on` 只保证启动顺序，不代表另两个应用已经配置完成。
 
@@ -108,6 +129,16 @@ curl --fail --silent --show-error http://127.0.0.1:8766/api/v1/health
 ```
 
 如果改过端口，这里也改成相同宿主机端口。预期包含 `"status":"ok"`。仅这一项通过，还不能证明 115 入库或 Emby 播放可用。
+
+### 可选的本地构建
+
+需要测试源码改动时，使用包含 Dockerfile 的完整项目，加上 [docker-compose.build.yml](../docker-compose.build.yml)。本地构建需要 BuildKit，并能访问 Docker Hub、GHCR、Debian 软件源、PyPI 和 npm。OpenList 和 Emby 仍由 Docker Hub 提供。三应用版执行以下命令。
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build --wait
+```
+
+独立版使用 `docker compose --env-file .env.existing -f docker-compose.existing.yml -f docker-compose.build.yml up -d --build --wait`。后续重新创建服务时也要保留这组参数。双击启动脚本会使用默认的远程镜像配置。
 
 ## 4. 初始化 MediaLink 密码
 
@@ -204,10 +235,11 @@ MediaLink 和 OpenList 使用 UID/GID `1001:1001`，Emby 按官方镜像的 `UID
 
 **不要在有数据的安装上使用 `down -v`、`volume prune` 或删除持久化卷。** 容器部署不会自动运行 Mac 的 `scripts/backup.sh`，需要另行备份。
 
-三应用版冷备份前先停止新增任务，等待当前写入完成。在安装目录执行 `docker compose volumes -q` 并核对卷名。以下示例仅适用于默认项目名 `medialink`。若使用自定义项目名，请先替换四个卷名的 `medialink_` 前缀和镜像名 `medialink:local` 中的项目名，避免备份到错误的卷。
+三应用版冷备份前先停止新增任务，等待当前写入完成。在安装目录执行 `docker compose volumes -q` 并核对卷名。以下示例仅适用于默认项目名 `medialink`。若使用自定义项目名，请先替换四个卷名的 `medialink_` 前缀，避免备份到错误的卷。
 
 ```sh
 mkdir -p backups
+backup_image="$(docker compose images -q medialink)"
 docker compose stop
 docker run --rm --network none --user 0:0 \
   -v medialink_medialink-data:/snapshot/medialink:ro \
@@ -215,7 +247,7 @@ docker run --rm --network none --user 0:0 \
   -v medialink_strm-data:/snapshot/strm:ro \
   -v medialink_emby-data:/snapshot/emby:ro \
   -v "$PWD/backups:/backup" \
-  medialink:local sh -c 'umask 077; tar -czf /backup/medialink-stack-$(date +%Y%m%d-%H%M%S).tar.gz -C /snapshot .'
+  "$backup_image" sh -c 'umask 077; tar -czf /backup/medialink-stack-$(date +%Y%m%d-%H%M%S).tar.gz -C /snapshot .'
 docker compose start
 ```
 
@@ -223,15 +255,22 @@ docker compose start
 
 恢复时先保留现有卷，优先恢复到另一组空卷，再核对目录拥有者为 `1001:1001`、凭据目录/文件权限及应用状态。不要把归档直接覆盖到运行中的数据库；恢复数据库不会回滚云盘的移动或下载操作。
 
+**仅更新 MediaLink 镜像**时，在安装目录执行以下命令。若旧配置仍包含 `build:` 或 `pull_policy: build`，先保存旧文件并换成新版本的 Compose 配置。保持项目名和数据卷名一致。如果固定了版本，先按需修改 `MEDIALINK_IMAGE`。独立版每条命令都要加上第 2 节的参数。
+
+```sh
+docker compose pull medialink
+docker compose up -d --wait
+docker compose ps
+```
+
 **ZIP 更新**先备份，在新目录解压新版，把原有 `.env` 或 `.env.existing` 复制到新目录，确认项目名、端口和外部路径一致，用原来的启动方式运行新版。不要覆盖安装目录中的私人备份。保留旧包和备份，确认可登录且任务、目录正常后再处理旧目录。
 
 **Git 三应用版更新**前完成备份并检查 `git status --short`，保留本地修改。状态干净后逐条执行，任一步失败先停下来处理。
 
 ```sh
 git pull --ff-only
-docker compose build --pull
-docker compose pull emby
-docker compose up -d
+docker compose pull
+docker compose up -d --wait
 docker compose ps
 ```
 
@@ -255,6 +294,6 @@ docker compose ps
 
 ## 10. 验证范围
 
-在 Linux ARM64 引擎中从解压目录启动三应用版，验证了 OpenList 与 Emby 公开接口、未登录设置接口返回 401、交互初始化、登录及重建容器后保留密码。独立版通过临时 SQLite 与 STRM 目录验证，未连接个人媒体库。
+在 Linux ARM64 引擎中使用单份 Compose 文件和 Docker Hub 镜像启动三应用版，验证了 OpenList 与 Emby 公开接口、未登录设置接口返回 401、交互初始化、登录及重建容器后保留密码。独立版通过临时 SQLite 与 STRM 目录验证，未连接个人媒体库。
 
-实际部署还需用自己的测试媒体确认 115 授权和入库、Strm 文件生成、Emby 刷新和播放。AMD64 实机、Windows 双击入口、硬件转码和公网入口尚未在这次测试中验证。
+实际部署还需用自己的测试媒体确认 115 授权和入库、Strm 文件生成、Emby 刷新和播放。AMD64 镜像通过了模拟环境中的启动、登录和来源检查。AMD64 实机、Windows 双击入口、硬件转码和公网入口尚未在这次测试中验证。

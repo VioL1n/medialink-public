@@ -1,6 +1,6 @@
 # MediaLink 一键部署
 
-先[安装并启动 Docker](https://docs.docker.com/get-started/get-docker/)，再完整解压此 ZIP，打开同时含有 `start.sh` 和 `docker-compose.yml` 的文件夹。Windows 请选择 Linux 容器。首次启动会联网下载镜像和依赖，无需另装 Python、Node.js 或 Git。也可查看[新手教程与常见问题](https://github.com/VioL1n/medialink-public#readme)或[下载最新版](https://github.com/VioL1n/medialink-public/archive/refs/heads/main.zip)。
+先[安装并启动 Docker](https://docs.docker.com/get-started/get-docker/)，再完整解压此 ZIP，打开同时含有 `start.sh` 和 `docker-compose.yml` 的文件夹。Windows 请选择 Linux 容器。首次启动会从 [Docker Hub](https://hub.docker.com/r/viol1n/medialink) 拉取镜像，无需编译，无需另装 Python、Node.js 或 Git。也可查看[新手教程与常见问题](https://github.com/VioL1n/medialink-public#readme)或[下载最新版](https://github.com/VioL1n/medialink-public/archive/refs/heads/main.zip)。
 
 已有 OpenList 和 Emby 时，请先看[单独安装 MediaLink](#已有-openlist-和-emby)，跳过双击启动步骤。
 
@@ -16,7 +16,7 @@
 | [OpenList](http://127.0.0.1:5244) | 5244 | 在本机用 `docker compose logs openlist` 查初始管理员密码，登录后改密。不要转发日志 |
 | [Emby](http://127.0.0.1:8096) | 8096 | 完成初始化并创建 API Key |
 
-默认只允许本机访问。NAS 远程访问、端口冲突、自定义项目名和无交互终端初始化见 [部署说明](../docs/DOCKER.md)。默认项目名为 `medialink`，同名部署共用已有卷，换文件夹也一样。另装一套前请修改项目名和端口。
+默认只允许本机访问。`openlist-init` 初始化空卷后正常退出。NAS 远程访问、端口冲突、自定义项目名和无交互终端初始化见 [部署说明](../docs/DOCKER.md)。默认项目名为 `medialink`，同名部署共用已有卷，换文件夹也一样。另装一套前请修改项目名和端口。
 
 ## 已有 OpenList 和 Emby
 

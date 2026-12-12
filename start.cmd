@@ -11,7 +11,7 @@ if "%~1"=="--existing" (
     goto failed
 )
 docker compose %options% config --quiet || goto failed
-docker compose %options% up -d --build --wait --wait-timeout 180 || goto failed
+docker compose %options% up -d --wait --wait-timeout 180 || goto failed
 docker compose %options% exec -T medialink python -m medialink.deployment %check% || goto failed
 docker compose %options% ps
 docker compose %options% exec medialink python -m medialink.cli init-password --if-unset || goto failed

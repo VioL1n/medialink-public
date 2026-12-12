@@ -33,6 +33,33 @@ docker compose --env-file .env.example config --quiet
 docker compose --env-file .env.existing.example -f docker-compose.existing.yml config --quiet
 ```
 
+## 发布 Docker Hub 镜像
+
+只从干净的公开仓库构建。先核对 `git remote -v`、`git status --short`、当前提交和 `.dockerignore`，再用有推送权限的 Docker Hub 账号登录。请勿把口令或访问令牌写进脚本或仓库。GitHub 推送与镜像发布是两个独立操作。
+
+以下示例要求 Buildx 支持两种架构，且本机镜像存储支持多平台镜像。先确认新标签没有被使用。
+
+```sh
+revision="$(git rev-parse HEAD)"
+image="viol1n/medialink:sha-$(git rev-parse --short=7 HEAD)"
+docker buildx build --platform linux/amd64,linux/arm64 --target medialink \
+  --label "org.opencontainers.image.revision=$revision" \
+  --label org.opencontainers.image.source=https://github.com/VioL1n/medialink-public \
+  --load -t "$image" .
+```
+
+分别在两种架构验证启动、登录、搜索来源。使用独立项目名、端口和空卷，用 `MEDIALINK_IMAGE` 指定候选镜像测试三应用版。通过后先推送版本标签，再更新 `latest`。
+
+```sh
+docker push "$image"
+docker buildx imagetools inspect "$image"
+docker tag "$image" viol1n/medialink:latest
+docker push viol1n/medialink:latest
+docker buildx imagetools inspect viol1n/medialink:latest
+```
+
+核对两个标签的多架构摘要和平台列表，并用未登录的 Docker 环境验证单份 Compose 配置可直接拉取和启动。
+
 ## 生成可交付的 Compose 压缩包
 
 在 Git 工作区运行 `python3 scripts/package_compose.py`，得到 `dist/MediaLink-Compose.zip` 和 SHA256。打包器使用当前工作区的文件内容，前后端源码按 Git 已跟踪路径和文件类型筛选，部署入口、配置样例与构建清单单独列出。新增模块时先确认它们进入清单。请核对压缩包中包含的源码和自定义地址是否适合交付，并确认分发范围。
